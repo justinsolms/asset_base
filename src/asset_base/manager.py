@@ -557,6 +557,8 @@ class ManagerBase(object):
     def get_time_series_processor(
         self, asset_list, cash_currency_ticker=None, price_item="close",
         keep_list=None):
+        # BUG: When cash_currency_ticker="ZAR" throws `TimeSeriesNoData: TimeSeriesNoData : Multiple Cash assets found for currency ticker 'ZAR'. Exactly one Cash asset is required.`
+
         """Get a time series processor for a list of assets.
 
         Parameters
@@ -581,7 +583,7 @@ class ManagerBase(object):
 
         Returns
         -------
-        TimeSeriesProcessor
+        .time_series_processor.TimeSeriesProcessor
             A TimeSeriesProcessor instance with time-series data loaded for all
             assets referenced in ``asset_list`` and the cash asset
             if specified by ``cash_currency_ticker``. The time-series data is
@@ -591,13 +593,13 @@ class ManagerBase(object):
 
         Notes
         -----
-                - Assets with missing time-series data are skipped and a warning is
-                    logged and the method proceeds with the
-          remaining assets. If no assets with usable time-series data are found
-          then a ``TimeSeriesNoData`` exception is raised.
+        - Assets with missing time-series data are skipped and a warning is
+          logged and the method proceeds with the remaining assets. If no assets
+          with usable time-series data are found then a ``TimeSeriesNoData``
+          exception is raised.
         - All listed assets and the cash asset must share the same price
-            currency. Currently mixed-currency portfolios are rejected with a
-            ``ValueError``.
+          currency. Currently mixed-currency portfolios are rejected with a
+          ``ValueError``.
         - The returned TimeSeriesProcessor performs validation, corporate action
           adjustment and resampling on a per-asset basis.
 
@@ -698,7 +700,7 @@ class ManagerBase(object):
 
         return tsp_all
 
-    def get_asset_dict(self, identity_code_list):
+    def get_asset_dict(self, by: str, identifier_list):
         """Get a dict of assets based on a list of identity codes.
 
         This is the main lookup path from persisted semantic identifiers to
@@ -707,43 +709,55 @@ class ManagerBase(object):
 
         Parameters
         ----------
-        identity_code_list : list of str
-            A list of asset identity codes.
+        by : str
+            The attribute to use for looking up assets. Valid strings are:
+            'identity_code', 'isin'.
+        identifier_list : list of str
+            A list of asset identifiers corresponding to the attribute specified by ``by``.
 
         Returns
         -------
         dict
-            Mapping of ``identity_code`` strings to ``Asset`` (or
+            Mapping of the requested identifier strings to ``Asset`` (or
             polymorphic child) instances found in the current session.
-            Unknown or malformed identity codes are skipped with a warning.
+            Unknown or malformed identifiers are skipped with a warning.
         """
         # Bulk query all assets at once with optimized polymorphic loading
         from sqlalchemy.orm import with_polymorphic
 
         # Use with_polymorphic to optimize joined table inheritance queries
         # This did not really speed things up much.
-        poly_asset = with_polymorphic(Asset, '*')
+        match by:
+            case "identity_code":
+                poly_asset = with_polymorphic(Asset, '*')
+                filter_attr = poly_asset.identity_code
+            case "isin":
+                poly_asset = with_polymorphic(Listed, '*')
+                filter_attr = poly_asset.isin
+            case _:
+                raise ValueError(f"Unsupported lookup attribute: {by}")
+
         assets = self.session.query(poly_asset).filter(
-            poly_asset.identity_code.in_(identity_code_list)
+            filter_attr.in_(identifier_list)
         ).all()
 
         # Build dict from results
-        asset_dict = {asset.identity_code: asset for asset in assets}
+        asset_dict = {getattr(asset, by): asset for asset in assets}
 
-        # Check for missing identity codes and log warnings
-        found_codes = set(asset_dict.keys())
-        requested_codes = set(identity_code_list)
-        missing_codes = requested_codes - found_codes
+        # Check for missing identifiers and log warnings
+        found_identifiers = set(asset_dict.keys())
+        requested_identifiers = set(identifier_list)
+        missing_identifiers = requested_identifiers - found_identifiers
 
-        for missing_code in missing_codes:
+        for missing_identifier in missing_identifiers:
             logger.warning(
-                "No asset found for identity_code %s", missing_code)
+                "No asset found for %s %s", by, missing_identifier)
 
         # Raise an error if no assets were found for any of the provided
         # identity codes
         if not asset_dict:
             raise TimeSeriesNoData(
-                "No assets found for the provided identity_code_list."
+                f"No assets found for the provided {by} list."
             )
 
         return asset_dict
