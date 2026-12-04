@@ -1,5 +1,3 @@
-# Turn off type checking for this module
-# type: ignore
 
 """Define classes describing assets such as financial assets.
 
@@ -90,9 +88,9 @@ from scipy.signal import filtfilt
 from sqlalchemy import Float, Integer, String, Enum, Boolean, UniqueConstraint, column
 from sqlalchemy import MetaData, Column, ForeignKey
 
-from sqlalchemy.orm import foreign, relationship
+from sqlalchemy.orm import Session, foreign, relationship
 from sqlalchemy.orm import object_session
-from sqlalchemy.orm.exc import NoResultFound
+from sqlalchemy.exc import NoResultFound
 from zmq import METADATA
 
 from asset_base.exceptions import FactoryError, EODSeriesNoData, DividendSeriesNoData, SplitSeriesNoData
@@ -177,15 +175,15 @@ class AssetBase(Common):
     # All historical generic time-series collection ranked by date_stamp
     _time_series_single_item = relationship(
         TimeSeriesBase,
-        order_by=TimeSeriesBase.date_stamp,
+        order_by="TimeSeriesBase.date_stamp",
         back_populates="_base_obj",
         uselist=True,
         lazy='selectin',
         )
 
-    def __init__(self, name, currency, quote_units="units"):
+    def __init__(self, name:str, currency:Currency, quote_units="units"):
         """Instance initialization."""
-        self.currency = currency
+        self.currency:Currency = currency
 
         # Check quote_units is valid
         if quote_units not in ("units", "cents"):
@@ -205,7 +203,7 @@ class AssetBase(Common):
         return self.identity_code
 
     @property
-    def currency_ticker(self):
+    def currency_ticker(self) -> str:
         """ISO 4217 3-letter currency code."""
         return self.currency.ticker
 
@@ -219,8 +217,14 @@ class AssetBase(Common):
             A session attached to the desired database.
 
         """
-        # See the Common parent class for how METADATA_GET_METHOD should be defined.   
-        data_frame = cls.METADATA_GET_METHOD()  
+        # See the Common parent class for how METADATA_GET_METHOD should be defined.
+        metadata_get_method = cls.METADATA_GET_METHOD
+        if metadata_get_method is None:
+            raise NotImplementedError(
+                f"{cls.__name__}.METADATA_GET_METHOD must be overridden"
+            )
+        data_frame = metadata_get_method()
+        
         # Bulk add/update metadata uses the class factory method
         cls.from_data_frame(session, data_frame)
 
@@ -454,6 +458,8 @@ class Asset(AssetBase):
         # Use direct SQL query for better performance than ORM
         from sqlalchemy import text
         session = object_session(self)
+        if session is None:
+            raise RuntimeError("The asset must be attached to a database session.")
 
         query = text("""
         SELECT
@@ -474,14 +480,15 @@ class Asset(AssetBase):
         ORDER BY tsb.date_stamp ASC
         """)
 
-        data_frame = pd.read_sql(query, session.bind, params={'asset_id': self._id})
+        data_frame = pd.read_sql(query, session.connection(), params={'asset_id': self._id}) # type: ignore
 
         if len(data_frame) == 0:
             raise EODSeriesNoData(f"Expected EOD data for {self.identity_code}.")
 
         # Handle quote_units conversion
         price_columns = ['price', 'open', 'close', 'high', 'low', 'adjusted_close']
-        if self.quote_units == "cents":
+        quote_units = self.quote_units
+        if isinstance(quote_units, str) and quote_units == "cents":
             for col in price_columns:
                 if col in data_frame.columns and data_frame[col].notna().any():
                     data_frame[col] = data_frame[col] / 100.0
@@ -491,7 +498,6 @@ class Asset(AssetBase):
         data_frame["date_stamp"] = pd.to_datetime(data_frame["date_stamp"])
         data_frame.set_index("date_stamp", inplace=True)
         data_frame.sort_index(inplace=True)  # Assure ascending
-        data_frame.name = self
 
         return data_frame
 
@@ -530,7 +536,7 @@ class Asset(AssetBase):
         last_eod = self.get_last_eod()
         return last_eod.date_stamp
 
-    def get_time_series_processor(self, price_item='price'):
+    def get_time_series_processor(self, price_item='price', reporting: bool=False):
         """Return a TimeSeriesProcessor for this asset.
 
         Parameters
@@ -541,13 +547,17 @@ class Asset(AssetBase):
             value is required to be 'price' as the EOD time-series for this
             class only has a 'price' item (See to_dict() method of the
             ``time_series.EODBase`` class and its polymorphs).
+        reporting : bool, optional
+            Whether to enable reporting mode in the ``TimeSeriesProcessor``
+            class. Default is False.
+            
 
         Returns
         -------
         .time_series_processor.TimeSeriesProcessor
             A ``.time_series_processor.TimeSeriesProcessor`` instance for this
-            asset which includes only the EOD time series and an `asset`
-            column set to this ``Asset`` instance.
+            asset which includes only the EOD time series and an `asset` column
+            set to this ``Asset`` instance.
         """
         # Check price item is valid
         eod = self.get_eod_series()
@@ -561,7 +571,7 @@ class Asset(AssetBase):
         columns_to_keep = ["asset", "date_stamp", price_item]
         prices_df = prices_df[columns_to_keep]
 
-        tsp = TimeSeriesProcessor(prices_df=prices_df)
+        tsp = TimeSeriesProcessor(prices_df=prices_df, reporting=reporting)
         return tsp
 
 class Cash(Asset):
@@ -615,28 +625,28 @@ class Cash(Asset):
         # Quote units always in 'units' for cash
         super().__init__(name, currency, quote_units="units")
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         """Return the official string output."""
         msg = "{}(currency={!r})".format(self.__class__.__name__, self.currency)
 
         return msg
 
-    def _get_identity_code(self):
+    def _get_identity_code(self) -> str:
         """Required for unique identification of instances and is not optional."""
         return self.ticker
 
     @property
-    def ticker(self):
+    def ticker(self) -> str:
         """ISO 4217 3-letter currency code."""
         return self.currency.ticker
 
     @property
-    def key_code(self):
+    def key_code(self) -> str:
         """A key string unique to the class instance."""
         return self.ticker
 
     @property
-    def long_name(self):
+    def long_name(self) -> str:
         """str: Return the long name string."""
         msg = "{} is an {} priced in {}.".format(
             self.name, self.__class__.__name__, self.currency.ticker
@@ -644,7 +654,7 @@ class Cash(Asset):
 
         return msg
 
-    def get_locality(self, domicile_code):
+    def get_locality(self, domicile_code) -> str:
         """Return the locality "domestic" or "foreign".
 
         The "domestic" or "foreign" status of an asset in a current account is
@@ -681,7 +691,7 @@ class Cash(Asset):
         return locality
 
     @classmethod
-    def factory(cls, session, ticker, create=True, **kwargs):
+    def factory(cls, session:Session, ticker: str, create: bool=True, **kwargs):
         """Manufacture/retrieve an instance from the given parameters.
 
         If a record of the specified class instance does not exist then add it,
@@ -744,7 +754,7 @@ class Cash(Asset):
         """
         # Check if entity exists in the session and if not then add it.
         try:
-            obj = session.query(cls).filter(cls.ticker == ticker).one()
+            obj = session.query(cls).filter(cls.ticker==ticker).one()
         except NoResultFound:
             # Raise exception if the currency is not found
             if not create:
@@ -815,7 +825,8 @@ class Cash(Asset):
             raise ValueError("Empty date_index argument.")
 
         # Make a list of dicts for a price of 1 currency unit per date
-        if self.quote_units == "cents":
+        quote_units = self.quote_units
+        if isinstance(quote_units, str) and quote_units == "cents":
             price = 100.0
         else:
             price = 1.0
@@ -825,11 +836,10 @@ class Cash(Asset):
         data_frame["date_stamp"] = pd.to_datetime(data_frame["date_stamp"])
         data_frame.set_index("date_stamp", inplace=True)
         data_frame.sort_index(inplace=True)  # Assure ascending
-        data_frame.name = self
 
         return data_frame
 
-    def get_time_series_processor(self, date_index, price_item='price'):
+    def get_time_series_processor(self, date_index, price_item='price', reporting: bool=False):
         """Return a TimeSeriesProcessor for this asset.
 
         Parameters
@@ -845,6 +855,9 @@ class Cash(Asset):
             value is required to be 'price' as the EOD time-series for this
             class only has a 'price' item (See to_dict() method of the
             ``time_series.EODBase`` class and its polymorphs).
+        reporting : bool, optional
+            Whether to enable reporting mode in the ``TimeSeriesProcessor``.
+            Default is False.
 
         Returns
         -------
@@ -865,7 +878,7 @@ class Cash(Asset):
         columns_to_keep = ["asset", "date_stamp", price_item]
         prices_df = prices_df[columns_to_keep]
 
-        tsp = TimeSeriesProcessor(prices_df=prices_df)
+        tsp = TimeSeriesProcessor(prices_df=prices_df, reporting=reporting)
 
         return tsp
 
@@ -936,7 +949,7 @@ class Forex(Cash):
     base_currency = relationship(Currency, foreign_keys=[_currency_id2])
 
     # Currency ticker is redundant information, but very useful and inexpensive
-    ticker = Column(String(6))
+    ticker = Column(String(6))  # pyright: ignore[reportAssignmentType]
 
     # There can be only one forex instance for a given
     # base_currency/price_currency which is already encoded in the
@@ -997,6 +1010,7 @@ class Forex(Cash):
         # The ticker and name are the two joined ISO 4217 3-letter currency
         # codes of the base and price currencies. For example, USDJPY for the
         # price of 1 USD in JPY.
+        # FIXME: Cannot assign to a property method
         self.ticker = self.identity_code
         self.name = self.identity_code  # Override the name to be the ticker
 
@@ -2488,7 +2502,7 @@ class ListedEquity(Listed):
         last_split = self.get_last_split()
         return last_split.date_stamp
 
-    def get_time_series_processor(self, price_item="close"):
+    def get_time_series_processor(self, price_item="close", reporting: bool=False):
         """Return a TimeSeriesProcessor for this asset.
 
         Parameters
@@ -2497,6 +2511,9 @@ class ListedEquity(Listed):
             The specific item of price such as 'close', 'open', `high`, or
             `low`. The selected price item will be renamed to "price" for the
             processor. The default is 'close'.
+        reporting : bool, optional
+            Whether to enable reporting mode in the ``TimeSeriesProcessor``.
+            Default is False.
 
         Returns
         -------
@@ -2505,6 +2522,7 @@ class ListedEquity(Listed):
             asset with the end-of-day prices, dividends, and splits data
             series. The `asset` column is set to this ``ListedEquity``
             instance.
+
 
         Raises
         ------
@@ -2563,7 +2581,7 @@ class ListedEquity(Listed):
             splits_df = splits_df[columns_to_keep]
 
         # Create and return the processor
-        tsp = TimeSeriesProcessor(prices_df, dividends_df, splits_df)
+        tsp = TimeSeriesProcessor(prices_df, dividends_df, splits_df, reporting=reporting)
 
         return tsp
 

@@ -1,6 +1,3 @@
-# Turn off type checking for this module
-# type: ignore
-
 """Declare common object infrastructure.
 
 This module provides the foundational classes for the asset_base system,
@@ -342,7 +339,7 @@ class UniqueNameMixin(object):
 
     __mapper_args__ = { "polymorphic_on": _discriminator, }
 
-    @declared_attr
+    @declared_attr.directive
     def __table_args__(cls):
         # Applies to every mapped subclass that includes this mixin
         return (UniqueConstraint("_discriminator", "name"),)
@@ -410,7 +407,7 @@ class IdentityCodeMixin:
     # another class could also expose "USD" as its identity code.
     identity_code = Column(String(64), index=True, nullable=False)
 
-    def sync_identity_code(self):
+    def sync_identity_code(self) -> str:
         """Persist the class-specific identity code onto the mapped column.
 
         This is intentionally explicit because several constructors derive the
@@ -423,7 +420,7 @@ class IdentityCodeMixin:
         self.identity_code = self._get_identity_code()
         return self.identity_code
 
-    def _get_identity_code(self):
+    def _get_identity_code(self) -> str:
         """Return the semantic identifier to persist on the model."""
         if self.IDENTITY_CODE_FIELD is None:
             raise NotImplementedError(
@@ -519,7 +516,7 @@ class Common(IdentityCodeMixin, Base):
 
     @classmethod
     @abstractmethod
-    def factory(cls, session, **kwargs):
+    def factory(cls, session: Session, **kwargs) -> "Common":
         """Manufacture/retrieve an instance from the given parameters.
 
         Factory Method Behaviour
@@ -568,12 +565,12 @@ class Common(IdentityCodeMixin, Base):
         pass
 
     @property
-    def class_name(self):
+    def class_name(self) -> str:
         """Single word class name (not the full module path)."""
         return self.__class__.__name__
 
     @classmethod
-    def key_code_id_table(cls, session):
+    def key_code_id_table(cls, session:Session) -> pd.DataFrame:
         """A table of all instance's ``Common._id`` against ``key_code``.
 
         This table is useful for translating any other party's unique entity
@@ -597,7 +594,7 @@ class Common(IdentityCodeMixin, Base):
         )
 
     @classmethod
-    def from_data_frame(cls, session, data_frame):
+    def from_data_frame(cls, session: Session, data_frame: pd.DataFrame):
         """Create multiple class instances in the session from a dataframe.
 
         The instances are added to the session.
@@ -622,7 +619,7 @@ class Common(IdentityCodeMixin, Base):
             cls.factory(session, **row)
 
     @classmethod
-    def to_data_frame(cls, session):
+    def to_data_frame(cls, session: Session) -> pd.DataFrame:
         """Convert class data attributes into a factory compatible dataframe.
 
         The dataframe is compatible with the ``from_data_frame`` method.
