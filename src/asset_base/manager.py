@@ -555,11 +555,10 @@ class ManagerBase(object):
     # dataframe of mixed currency time series.
 
     def get_time_series_processor(
-        self, asset_list, cash_currency_ticker=None, price_item="close",
-        keep_list=None):
-        # BUG: When cash_currency_ticker="ZAR" throws `TimeSeriesNoData: TimeSeriesNoData : Multiple Cash assets found for currency ticker 'ZAR'. Exactly one Cash asset is required.`
-
+        self, asset_list:list[Asset], cash_currency_ticker:str|None=None, 
+        price_item:str="close", keep_list=None, reporting:bool=False):
         """Get a time series processor for a list of assets.
+
 
         Parameters
         ----------
@@ -580,6 +579,9 @@ class ManagerBase(object):
             returned ``TimeSeriesProcessor`` regardless of any criteria that
             would otherwise cause them to be dropped during processing. Must
             be a subset of ``asset_list``. Default is ``None``.
+        reporting : bool, optional
+            Whether to enable reporting mode in the ``TimeSeriesProcessor``.
+            Default is False.
 
         Returns
         -------
@@ -619,6 +621,7 @@ class ManagerBase(object):
         # Resolve the unique Cash asset for the requested currency if a
         # cash_currency_ticker is provided. If not provided then no cash asset
         # is included.
+        # BUG: When cash_currency_ticker="ZAR" throws `TimeSeriesNoData: TimeSeriesNoData : Multiple Cash assets found for currency ticker 'ZAR'. Exactly one Cash asset is required.`
         if cash_currency_ticker is not None:
             try:
                 cash_currency = (
@@ -666,7 +669,10 @@ class ManagerBase(object):
         tsp_list = []
         for asset in asset_list:
             try:
-                tsp = asset.get_time_series_processor(price_item=price_item)
+                tsp = asset.get_time_series_processor(
+                    price_item=price_item, 
+                    reporting=reporting
+                )
             except EODSeriesNoData:
                 logger.warning(
                     "Missing EOD series for asset %s (identity_code=%s). "
@@ -682,14 +688,16 @@ class ManagerBase(object):
                 "No usable listed assets with time-series data for the "
                 "provided asset_list."
             )
+        non_cash_tsp = TimeSeriesProcessor.concat(tsp_list)
 
         # Combine all listed TimeSeriesProcessors and derive the common
         # date index for building the cash series.
-        non_cash_tsp = TimeSeriesProcessor.concat(tsp_list)
         if cash_asset is not None:
             date_index = non_cash_tsp.get_date_index()
             cash_tsp = cash_asset.get_time_series_processor(
-                date_index=date_index, price_item="price"
+                date_index=date_index, 
+                price_item="price",  # For cash there are only "price" items available
+                reporting=reporting
             )
             tsp_all = TimeSeriesProcessor.concat([non_cash_tsp, cash_tsp])
         else:

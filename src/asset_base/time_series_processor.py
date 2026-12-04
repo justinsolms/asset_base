@@ -26,20 +26,25 @@ class TimeSeriesProcessor():
     Parameters
     ----------
     prices_df : pandas.DataFrame
-        Raw trade-daily price data with columns:
-        ``['asset', 'date_stamp', 'price']``.
+        Raw trade-daily price data with columns: ``['asset', 'date_stamp',
+        'price']``.
     dividends_df : pandas.DataFrame, optional
-        Dividend data with columns:
-        ``['asset', 'date_stamp', 'unadjusted_value']``.
-        If provided, total returns are computed. Default is ``None``.
+        Dividend data with columns: ``['asset', 'date_stamp',
+        'unadjusted_value']``. If provided, total returns are computed. Default
+        is ``None``.
     splits_df : pandas.DataFrame, optional
-        Share split data with columns:
-        ``['asset', 'date_stamp', 'numerator', 'denominator']``.
-        Default is ``None``.
+        Share split data with columns: ``['asset', 'date_stamp', 'numerator',
+        'denominator']``. Default is ``None``.
     keep_list : list, optional
         List of asset identifiers (matching the ``asset`` column values) to
-        retain regardless of any criteria that would otherwise cause them to
-        be dropped. Default is ``None``.
+        retain regardless of any criteria that would otherwise cause them to be
+        dropped. Default is ``None``.
+    reporting : bool, optional
+        Flag to enable or disable processing steps that drop time-series data
+        based on various criteria. When reporting we want all the data without
+        pruning regardless of the criteria that would normally trigger the
+        removal of time-series data during the various processing steps. Default
+        is ``False``.
 
     Notes
     -----
@@ -47,15 +52,15 @@ class TimeSeriesProcessor():
     hashable identifiers used to group time-series rows by security.
 
     This class prepares raw price data for downstream return and risk analysis
-    by performing a series of cleaning and transformation steps. The main processing steps include:
-    1. Validate that prices are strictly positive and numeric.
-    2. Validate that price frequency is trade or daily, and set to daily.
-    3. Normalize and order dates, ensuring proper datetime types and sorting.
-    4. Drop samples with NaN prices.
-    5. Check that sample size is adequate for reliable correlation matrix estimation.
-    6. Apply corporate actions (splits and dividends) to compute total returns.
-    7. Add a total return index (TRI) column.
-    8. Add adjusted price columns anchored to the first and last price.
+    by performing a series of cleaning and transformation steps. The main
+    processing steps include: 1. Validate that prices are strictly positive and
+    numeric. 2. Validate that price frequency is trade or daily, and set to
+    daily. 3. Normalize and order dates, ensuring proper datetime types and
+    sorting. 4. Drop samples with NaN prices. 5. Check that sample size is
+    adequate for reliable correlation matrix estimation. 6. Apply corporate
+    actions (splits and dividends) to compute total returns. 7. Add a total
+    return index (TRI) column. 8. Add adjusted price columns anchored to the
+    first and last price.
 
     TODO: Outlier Identification Proposal
     -------------------------------------
@@ -71,8 +76,8 @@ class TimeSeriesProcessor():
     - Outliers are identified using z-scores. A typical outlier is identified
       when the z-score exceeds 3 standard deviations.
 
-    No code has been developed for outlier removal, only identification.
-    There are three completely different species that gets mixed up:
+    No code has been developed for outlier removal, only identification. There
+    are three completely different species that gets mixed up:
 
     +--------------+--------------------------+-----------+----------------+
     | Type         | Example                  | Remove?   | Why            |
@@ -102,6 +107,7 @@ class TimeSeriesProcessor():
         dividends_df: pd.DataFrame | None = None,
         splits_df: pd.DataFrame | None = None,
         keep_list: list | None = None,
+        reporting: bool = False,
     ) -> None:
         """Initialize the TimeSeriesProcessor with type checking."""
 
@@ -139,6 +145,9 @@ class TimeSeriesProcessor():
             splits_df.copy() if splits_df is not None else None
         )
         self._keep_list: set = set(keep_list) if keep_list else set()
+        
+        # Store reporting flag
+        self.reporting = reporting
 
         # Normalize date column types where possible
         try:
@@ -188,8 +197,11 @@ class TimeSeriesProcessor():
         self._validate_prices()
         self._validate_sampling_frequency()
         self._normalize_and_order_dates()
-        self._dropna_prices()
-        self._check_sample_size_adequacy()
+        if self.reporting:
+            pass
+        else:
+            self._dropna_prices()
+            self._check_sample_size_adequacy()
         self._apply_corporate_actions()
         self._add_total_return_index()
         self._add_adjusted_price_columns()
