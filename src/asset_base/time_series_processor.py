@@ -8,7 +8,9 @@ from lark import logger
 import numpy as np
 import pandas as pd
 
-import scipy.stats as sp_stats
+from sqlalchemy.orm import Session
+
+from .asset import Asset, get_asset_dict
 
 # Get module-named logger.
 import logging
@@ -26,43 +28,43 @@ class TimeSeriesProcessor():
     Parameters
     ----------
     prices_df : pandas.DataFrame
-        Raw trade-daily price data with columns: ``['asset', 'date_stamp',
-        'price']``.
+        Raw trade-daily price data with column types: `asset`: asset.Asset (or
+        one of it's polymorphs), `date_stamp`: pd.Timestamp, `price`: numeric.
     dividends_df : pandas.DataFrame, optional
-        Dividend data with columns: ``['asset', 'date_stamp',
-        'unadjusted_value']``. If provided, total returns are computed. Default
-        is ``None``.
+        Dividend data with column types: `asset`: asset.Asset (or one of it's
+        polymorphs), `date_stamp`: pd.Timestamp, `unadjusted_value`: numeric. If
+        provided, total returns are computed. Default is `None`.
     splits_df : pandas.DataFrame, optional
-        Share split data with columns: ``['asset', 'date_stamp', 'numerator',
-        'denominator']``. Default is ``None``.
-    keep_list : list, optional
-        List of asset identifiers (matching the ``asset`` column values) to
-        retain regardless of any criteria that would otherwise cause them to be
-        dropped. Default is ``None``.
+        Share split data with column types: `asset`: asset.Asset (or one of it's
+        polymorphs), `date_stamp`: pd.Timestamp, `numerator`: numeric,
+        `denominator`: numeric. Default is `None`.
+    keep_list : list[str], optional
+        List of asset identifiers (in the `asset` column values) to retain
+        regardless of any criteria that would otherwise cause them to be
+        dropped. These should correspond to the identifier specified by
+        ``keep_list_identifier``. Default is `None`.
+    keep_list_identifier : str, optional
+        The attribute to use for interpreting the values in ``keep_list``.
+        Default is ``identity_code``. See the ``asset.get_asset_dict`` method
+        for valid identifier attributes.
     reporting : bool, optional
         Flag to enable or disable processing steps that drop time-series data
         based on various criteria. When reporting we want all the data without
         pruning regardless of the criteria that would normally trigger the
         removal of time-series data during the various processing steps. Default
-        is ``False``.
+        is `False`.
 
     Notes
     -----
-    The ``asset`` column values may be full ``Asset`` instances or other
-    hashable identifiers used to group time-series rows by security.
+    In the above parameter descriptions, the `asset` column refers to the unique
+    identifier for each asset. The `asset` column values may be ``asset.Asset``,
+    or polymorph, instances.
 
     This class prepares raw price data for downstream return and risk analysis
     by performing a series of cleaning and transformation steps. The main
-    processing steps include: 1. Validate that prices are strictly positive and
-    numeric. 2. Validate that price frequency is trade or daily, and set to
-    daily. 3. Normalize and order dates, ensuring proper datetime types and
-    sorting. 4. Drop samples with NaN prices. 5. Check that sample size is
-    adequate for reliable correlation matrix estimation. 6. Apply corporate
-    actions (splits and dividends) to compute total returns. 7. Add a total
-    return index (TRI) column. 8. Add adjusted price columns anchored to the
-    first and last price.
+    processing steps are found in the ``process`` method of this class.
 
-    TODO: Outlier Identification Proposal
+    TODO: Outlier Identification Proposal (not yet implemented, or maybe should not as it could mess with genuine market jumps)
     -------------------------------------
     Outliers are not removed automatically. Instead, they are identified and
     flagged in the output DataFrame for manual review. This is to avoid
@@ -100,72 +102,115 @@ class TimeSeriesProcessor():
     """
 
     ASSET_COLUMN = "asset"
+    REQUIRED_PRICE_COLUMNS = {"asset", "date_stamp", "price"}
+    REQUIRED_DIVIDEND_COLUMNS = {"asset", "date_stamp", "unadjusted_value"}
+    REQUIRED_SPLIT_COLUMNS = {"asset", "date_stamp", "numerator", "denominator"}
 
     def __init__(
         self,
+        session: Session,
         prices_df: pd.DataFrame,
         dividends_df: pd.DataFrame | None = None,
         splits_df: pd.DataFrame | None = None,
-        keep_list: list | None = None,
+        keep_list_identifier: str = "identity_code",
+        keep_list: list[str] = [],
         reporting: bool = False,
     ) -> None:
         """Initialize the TimeSeriesProcessor with type checking."""
-
-        # Basic type checks
+        # Type check the session parameter
+        if not isinstance(session, Session):
+            raise TypeError("session must be a SQLAlchemy Session instance")
+        self.session: Session = session
+        
+        # Type check the keep_list_identifier parameter
+        if keep_list_identifier is not None and not isinstance(keep_list_identifier, str):
+            raise TypeError("keep_list_identifier must be a string or None")
+        self._keep_list_identifier: str = keep_list_identifier if keep_list_identifier is not None else "identity_code"
+        # Type check the keep_list parameter and items
+        if not isinstance(keep_list, list):
+            raise TypeError("keep_list must be a list")
+        if not all(isinstance(item, str) for item in keep_list):
+            raise TypeError("All items in keep_list must be strings")
+        
+        # Get the list of asset.Asset instances from the keep_list
+        keep_list_assets: list[Asset] = []
+        for identifier in keep_list:
+            asset_instance = self._get_asset_by_identifier(identifier)
+            if asset_instance is not None:
+                keep_list_assets.append(asset_instance)
+                
+        keep_asset_dict = get_asset_dict(session, by=keep_list_identifier, identifier_list=keep_list)
+        self._keep_list: list[Asset] = list(keep_asset_dict.values())
+        
+        # Type check and reporting flag
+        if not isinstance(reporting, bool):
+            raise TypeError("reporting must be a bool")
+        self.reporting: bool = reporting
+        
+        # Type checking prices dataframes and for duplicate asset-date_stamp pairs
         if not isinstance(prices_df, pd.DataFrame):
             raise TypeError("prices_df must be a pandas.DataFrame")
-
-        required_price_cols = {self.ASSET_COLUMN, "date_stamp", "price"}
-        if not required_price_cols.issubset(set(prices_df.columns)):
-            missing = required_price_cols - set(prices_df.columns)
+        if not self.REQUIRED_PRICE_COLUMNS.issubset(set(prices_df.columns)):
+            missing = self.REQUIRED_PRICE_COLUMNS - set(prices_df.columns)
             raise ValueError(f"prices_df is missing required columns: {missing}")
+        # Check for duplicates
+        if prices_df.duplicated(subset=['asset', 'date_stamp']).any():
+            raise ValueError("prices_df contains duplicate asset-date_stamp pairs")
+        # Check that prices_df is not empty even after dropping all NaN columns
+        if prices_df.dropna(subset=['price']).empty:
+            raise ValueError("prices_df is empty after dropping all NaN price values")
 
+        # Type checking dividends dataframes and for duplicate asset-date_stamp pairs
         if dividends_df is not None:
             if not isinstance(dividends_df, pd.DataFrame):
                 raise TypeError("dividends_df must be a pandas.DataFrame or None")
-            required_div_cols = {self.ASSET_COLUMN, "date_stamp", "unadjusted_value"}
-            if not required_div_cols.issubset(set(dividends_df.columns)):
-                missing = required_div_cols - set(dividends_df.columns)
+            if not self.REQUIRED_DIVIDEND_COLUMNS.issubset(set(dividends_df.columns)):
+                missing = self.REQUIRED_DIVIDEND_COLUMNS - set(dividends_df.columns)
                 raise ValueError(f"dividends_df is missing required columns: {missing}")
-
+            if dividends_df is not None and dividends_df.duplicated(subset=['asset', 'date_stamp']).any():
+                raise ValueError("dividends_df contains duplicate asset-date_stamp pairs")
+        
+        # Type checking splits dataframes and for duplicate asset-date_stamp pairs
         if splits_df is not None:
             if not isinstance(splits_df, pd.DataFrame):
                 raise TypeError("splits_df must be a pandas.DataFrame or None")
-            required_split_cols = {self.ASSET_COLUMN, "date_stamp", "numerator", "denominator"}
-            if not required_split_cols.issubset(set(splits_df.columns)):
-                missing = required_split_cols - set(splits_df.columns)
+            if not self.REQUIRED_SPLIT_COLUMNS.issubset(set(splits_df.columns)):
+                missing = self.REQUIRED_SPLIT_COLUMNS - set(splits_df.columns)
                 raise ValueError(f"splits_df is missing required columns: {missing}")
+            if splits_df is not None and splits_df.duplicated(subset=['asset', 'date_stamp']).any():
+                raise ValueError("splits_df contains duplicate asset-date_stamp pairs")
+
+        # Validate column types for each DataFrame
+        def validate_column_types(
+            dataframe: pd.DataFrame,
+            dataframe_name: str,
+            numeric_columns: tuple[str, ...],
+        ) -> None:
+            if not dataframe["asset"].map(lambda value: isinstance(value, Asset)).all():
+                raise TypeError(
+                    f"Every value in {dataframe_name}.asset must be an "
+                    "asset.Asset instance or a polymorphic subclass"
+                )
+            if not dataframe["date_stamp"].map(
+                lambda value: isinstance(value, pd.Timestamp)
+            ).all():
+                raise TypeError(
+                    f"Every value in {dataframe_name}.date_stamp must be a pd.Timestamp"
+                )
+            for column in numeric_columns:
+                if not pd.api.types.is_numeric_dtype(dataframe[column]):
+                    raise TypeError(f"{dataframe_name}.{column} must be numeric")
+
+        validate_column_types(prices_df, "prices_df", ("price",))
+        if dividends_df is not None:
+            validate_column_types(dividends_df, "dividends_df", ("unadjusted_value",))
+        if splits_df is not None:
+            validate_column_types(splits_df, "splits_df", ("numerator", "denominator"))
 
         # Assign attributes with explicit type hints
         self._prices_df: pd.DataFrame = prices_df.copy()
-        self._dividends_df: pd.DataFrame | None = (
-            dividends_df.copy() if dividends_df is not None else None
-        )
-        self._splits_df: pd.DataFrame | None = (
-            splits_df.copy() if splits_df is not None else None
-        )
-        self._keep_list: set = set(keep_list) if keep_list else set()
-        
-        # Store reporting flag
-        self.reporting = reporting
-
-        # Normalize date column types where possible
-        try:
-            self._prices_df["date_stamp"] = pd.to_datetime(self._prices_df["date_stamp"])
-        except Exception:
-            raise TypeError("prices_df.date_stamp must be convertible to pandas datetime")
-
-        if self._dividends_df is not None:
-            try:
-                self._dividends_df["date_stamp"] = pd.to_datetime(self._dividends_df["date_stamp"])
-            except Exception:
-                raise TypeError("dividends_df.date_stamp must be convertible to pandas datetime")
-
-        if self._splits_df is not None:
-            try:
-                self._splits_df["date_stamp"] = pd.to_datetime(self._splits_df["date_stamp"])
-            except Exception:
-                raise TypeError("splits_df.date_stamp must be convertible to pandas datetime")
+        self._dividends_df: pd.DataFrame | None = (dividends_df.copy() if dividends_df is not None else None)
+        self._splits_df: pd.DataFrame | None = (splits_df.copy() if splits_df is not None else None)
 
     def set_keep_list(self, keep_list: list | None) -> None:
         """Set asset identifiers to retain regardless of later drop criteria.
@@ -177,7 +222,9 @@ class TimeSeriesProcessor():
             to retain regardless of any criteria that would otherwise cause
             them to be dropped.
         """
-        self._keep_list = set(keep_list) if keep_list else set()
+        if keep_list is not None and not isinstance(keep_list, list):
+            raise TypeError("keep_list must be a list or None")
+        self._keep_list = keep_list.copy() if keep_list is not None else []
 
     def process(self) -> None:
         """Execute all processing steps in order.
@@ -196,7 +243,7 @@ class TimeSeriesProcessor():
         # Complete processing steps
         self._validate_prices()
         self._validate_sampling_frequency()
-        self._normalize_and_order_dates()
+        self._rank_by_assets_and_dates()
         if self.reporting:
             pass
         else:
@@ -280,18 +327,14 @@ class TimeSeriesProcessor():
             group_list.append(group)
         self._prices_df = pd.concat(group_list, ignore_index=True)
 
-    def _normalize_and_order_dates(self) -> None:
+    def _rank_by_assets_and_dates(self) -> None:
         """Normalize `date_stamp` types, sort and deduplicate dates. """
-        # Ensure date_stamp is datetime type
-        self._prices_df['date_stamp'] = pd.to_datetime(self._prices_df['date_stamp'])
-
-        # Sort by asset and date_stamp
+        # Rank all DataFrames' rows by the date stamp column
         self._prices_df = self._prices_df.sort_values(by=['asset', 'date_stamp'])
-
-        # Remove duplicate dates, keeping the first occurrence
-        self._prices_df = self._prices_df.drop_duplicates(
-            subset=['asset', 'date_stamp'], keep='first'
-        )
+        if self._dividends_df is not None and not self._dividends_df.empty:
+            self._dividends_df = self._dividends_df.sort_values(by=['asset', 'date_stamp'])
+        if self._splits_df is not None and not self._splits_df.empty:
+            self._splits_df = self._splits_df.sort_values(by=['asset', 'date_stamp'])
 
     @staticmethod
     def _median_absolute_price_deviation(price_diff:pd.Series) -> tuple[float, float]:
@@ -711,13 +754,18 @@ class TimeSeriesProcessor():
         Returns
         -------
         TimeSeriesProcessor
-            A new TimeSeriesProcessor instance containing the concatenated data.
+            A new TimeSeriesProcessor instance containing the concatenated data
+            and unique keep-list identifiers in their first-seen order.
 
         Raises
         ------
         TypeError
             If any item in tsp_list is not a TimeSeriesProcessor instance.
+        ValueError
+            If tsp_list is empty or reporting values differ.
         """
+        # FIXME: Concatenation must concatenate keep list attributes
+        # FIXME: Concatenation must concatenate reporting attributes
         if not all(isinstance(tsp, TimeSeriesProcessor) for tsp in tsp_list):
             raise TypeError("All items in tsp_list must be TimeSeriesProcessor instances")
 
@@ -725,20 +773,28 @@ class TimeSeriesProcessor():
         if not tsp_list:
             raise ValueError("tsp_list cannot be empty")
 
-        # Remove None items form the tsp_list
-        tsp_list = [tsp for tsp in tsp_list if tsp is not None]
+        # Ensure all TimeSeriesProcessor instances have the same keep_list_identifier
+        combined_keep_list_identifier = tsp_list[0]._keep_list_identifier
+        if any(tsp._keep_list_identifier != combined_keep_list_identifier for tsp in tsp_list):
+            raise ValueError("All TimeSeriesProcessor instances must have the same keep_list_identifier.")
 
-        # Check that the tsp_list is not empty after removing None items
-        if not tsp_list:
-            raise ValueError("tsp_list cannot be empty after removing None items")
+        # Combine keep lists from all TimeSeriesProcessor instances, ensuring uniqueness
+        combined_keep_list = []
+        for tsp in tsp_list:
+            for asset in tsp._keep_list:
+                if asset not in combined_keep_list:
+                    combined_keep_list.append(asset)
 
-        # Exclude DataFrame concatenation with empty or all-NA entries
+        # Ensure all TimeSeriesProcessor instances have the same reporting attribute
+        combined_reporting_bool = tsp_list[0].reporting
+        if any(tsp.reporting != combined_reporting_bool for tsp in tsp_list):
+            raise ValueError("All TimeSeriesProcessor instances must have the same reporting attribute value.")
+
+        # Exclude DataFrame concatenation with empty prices
         prices_dfs = [
             tsp._prices_df for tsp in tsp_list if tsp._prices_df
             is not None and not tsp._prices_df.empty
         ]
-        if not prices_dfs:
-            raise ValueError("At least one TimeSeriesProcessor must have a non-empty prices_df")
         combined_prices = pd.concat(prices_dfs, ignore_index=True)
 
         combined_dividends = None
@@ -760,5 +816,8 @@ class TimeSeriesProcessor():
         return TimeSeriesProcessor(
             prices_df=combined_prices,
             dividends_df=combined_dividends,
-            splits_df=combined_splits
+            splits_df=combined_splits,
+            keep_list_identifier=combined_keep_list_identifier,
+            keep_list=combined_keep_list,
+            reporting=combined_reporting_bool
         )

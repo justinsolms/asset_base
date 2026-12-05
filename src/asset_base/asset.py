@@ -1,4 +1,3 @@
-
 """Define classes describing assets such as financial assets.
 
 This module defines asset classes representing financial instruments including
@@ -79,6 +78,7 @@ import functools
 from flask.cli import F
 import numpy as np
 import pandas as pd
+from zmq import METADATA
 
 import stdnum.isin as stdisin
 
@@ -88,12 +88,12 @@ from scipy.signal import filtfilt
 from sqlalchemy import Float, Integer, String, Enum, Boolean, UniqueConstraint, column
 from sqlalchemy import MetaData, Column, ForeignKey
 
-from sqlalchemy.orm import Session, foreign, relationship
-from sqlalchemy.orm import object_session
+from sqlalchemy.orm import Session, relationship
+from sqlalchemy.orm import object_session, with_polymorphic
 from sqlalchemy.exc import NoResultFound
-from zmq import METADATA
 
-from asset_base.exceptions import FactoryError, EODSeriesNoData, DividendSeriesNoData, SplitSeriesNoData
+from asset_base.exceptions import FactoryError
+from asset_base.exceptions import EODSeriesNoData, DividendSeriesNoData, SplitSeriesNoData, TimeSeriesNoData
 from asset_base.exceptions import ReconcileError
 from asset_base.exceptions import BadISIN
 from asset_base.financial_data import Dump
@@ -119,6 +119,91 @@ logging.basicConfig(stream=sys.stderr, level=logging.DEBUG)
 metadata = MetaData()
 
 ASSET_CLASSES = ("money", "bond", "property", "equity", "commodity", "multi")
+
+
+def get_asset_dict(session: Session, by: str, identifier_list):
+    """Get a dict of assets based on a list of identity codes.
+
+    This is the main lookup path from persisted semantic identifiers to live
+    ``Asset`` instances. It intentionally uses ``identity_code`` rather than
+    the current time-series ``identity`` payload.
+
+    Parameters
+    ----------
+    session : sqlalchemy.orm.Session
+        The active SQLAlchemy session to use for querying assets.
+    by : str
+        The attribute to use for looking up assets. Valid strings are:
+        'identity_code':
+            The unique identity code for the asset. Common across all asset
+            types.
+        'isin':
+            The International Securities Identification Number (ISIN) for the
+            asset. Specific to listed securities.
+    identifier_list : list of str
+        A list of asset identifiers corresponding to the attribute specified
+        by ``by``. Please see the asset.Asset and polymorphic child classes
+        for valid identifiers to use with each class. The 'identity_code'
+        attribute is generally preferred as it is common across all asset
+        types.
+
+    Returns
+    -------
+    dict
+        Mapping of the requested identifier strings to ``Asset`` (or
+        polymorphic child) instances found in the current session. Unknown
+        or malformed identifiers are skipped with a warning.
+        
+    Raises
+    ------
+    TimeSeriesNoData
+        If no assets are found for the provided identifier list.
+    """
+    # Type check parameters
+    if not isinstance(session, Session):
+        raise TypeError("session must be a SQLAlchemy Session instance")
+    if not isinstance(by, str):
+        raise TypeError("by must be a string")
+    if not isinstance(identifier_list, list):
+        raise TypeError("identifier_list must be a list of strings")
+    if not all(isinstance(identifier, str) for identifier in identifier_list):
+        raise TypeError("All elements in identifier_list must be strings")
+    
+    # Use with_polymorphic to optimize joined table inheritance queries
+    # This did not really speed things up much.
+    match by:
+        case "identity_code":
+            poly_asset = with_polymorphic(Asset, '*')
+            filter_attr = poly_asset.identity_code
+        case "isin":
+            poly_asset = with_polymorphic(Listed, '*')
+            filter_attr = poly_asset.isin
+        case _:
+            raise ValueError(f"Unsupported lookup attribute: {by}")
+
+    # Query asset and raise if none found
+    assets = session.query(poly_asset).filter(
+        filter_attr.in_(identifier_list)
+    ).all()
+    if not assets:
+        raise TimeSeriesNoData(
+            f"No assets found for the provided {by} list."
+        )
+
+    # Build dict from results
+    asset_dict = {getattr(asset, by): asset for asset in assets}
+
+    # Check for missing identifiers and log warnings
+    found_identifiers = set(asset_dict.keys())
+    requested_identifiers = set(identifier_list)
+    missing_identifiers = requested_identifiers - found_identifiers
+
+    for missing_identifier in missing_identifiers:
+        logger.warning(
+            "No asset found for %s %s", by, missing_identifier)
+
+    return asset_dict
+
 
 @functools.total_ordering
 class AssetBase(Common):
@@ -536,17 +621,31 @@ class Asset(AssetBase):
         last_eod = self.get_last_eod()
         return last_eod.date_stamp
 
-    def get_time_series_processor(self, price_item='price', reporting: bool=False):
+    def get_time_series_processor(
+        self, 
+        price_item='price', 
+        keep_list_identifier='identity_code',
+        keep_list=[],
+        reporting: bool=False) -> TimeSeriesProcessor:
         """Return a TimeSeriesProcessor for this asset.
 
         Parameters
         ----------
         price_item : str, optional
-            The single price item column to keep. This argument is standardized
-            across all asset classes and their time-series. In this class the
-            value is required to be 'price' as the EOD time-series for this
-            class only has a 'price' item (See to_dict() method of the
-            ``time_series.EODBase`` class and its polymorphs).
+            The price item to use for listed assets. These could be 'open',
+            'close', 'high' or 'low' depending on the available data. Default is
+            'close'.
+        keep_list_identifier : str, optional
+            The attribute name of the asset instances to use for identifying
+            them in the keep list. Default is "identity_code". See the
+            ``asset.get_asset_dict`` method for more details on available
+            identifiers.
+        keep_list : list of asset_base.asset.AssetBase, optional
+            A list of asset identifiers corresponding to the attribute specified
+            by ``keep_list_identifier``. Please see the asset.Asset and polymorphic
+            child classes for valid identifiers to use with each class. The
+            'identity_code' attribute is generally preferred as it is common
+            across all asset types.
         reporting : bool, optional
             Whether to enable reporting mode in the ``TimeSeriesProcessor``
             class. Default is False.
@@ -559,6 +658,23 @@ class Asset(AssetBase):
             asset which includes only the EOD time series and an `asset` column
             set to this ``Asset`` instance.
         """
+        # Type checking
+        if not isinstance(price_item, str):
+            raise TypeError("`price_item` must be a string.")
+        if not isinstance(keep_list_identifier, str):
+            raise TypeError("`keep_list_identifier` must be a string.")
+        if not isinstance(keep_list, list):
+            raise TypeError("`keep_list` must be a list.")
+        if not all(isinstance(item, str) for item in keep_list):
+            raise TypeError("All items in `keep_list` must be strings.")
+        if not isinstance(reporting, bool):
+            raise TypeError("`reporting` must be a boolean.")
+        
+        # Get the object's database session 
+        session = object_session(self)
+        if session is None:
+            raise ValueError("The asset is not attached to a database session.")
+        
         # Check price item is valid
         eod = self.get_eod_series()
         if price_item not in eod.columns:
@@ -571,7 +687,13 @@ class Asset(AssetBase):
         columns_to_keep = ["asset", "date_stamp", price_item]
         prices_df = prices_df[columns_to_keep]
 
-        tsp = TimeSeriesProcessor(prices_df=prices_df, reporting=reporting)
+        tsp = TimeSeriesProcessor(
+            session=session, 
+            prices_df=prices_df, 
+            keep_list_identifier=keep_list_identifier,
+            keep_list=keep_list,
+            reporting=reporting
+        )
         return tsp
 
 class Cash(Asset):
@@ -839,7 +961,7 @@ class Cash(Asset):
 
         return data_frame
 
-    def get_time_series_processor(self, date_index, price_item='price', reporting: bool=False):
+    def get_time_series_processor(self, date_index, price_item='price') -> TimeSeriesProcessor:
         """Return a TimeSeriesProcessor for this asset.
 
         Parameters
@@ -855,9 +977,6 @@ class Cash(Asset):
             value is required to be 'price' as the EOD time-series for this
             class only has a 'price' item (See to_dict() method of the
             ``time_series.EODBase`` class and its polymorphs).
-        reporting : bool, optional
-            Whether to enable reporting mode in the ``TimeSeriesProcessor``.
-            Default is False.
 
         Returns
         -------
@@ -867,6 +986,17 @@ class Cash(Asset):
             with dates from the `date_index` argument and an `asset` column set
             to this ``Cash`` instance.
         """
+        # Type checking
+        if not isinstance(date_index, pd.DatetimeIndex):
+            raise TypeError("`date_index` must be a pandas.DatetimeIndex.")
+        if not isinstance(price_item, str):
+            raise TypeError("`price_item` must be a string.")
+        
+        # Get the object's database session 
+        session = object_session(self)
+        if session is None:
+            raise ValueError("The asset is not attached to a database session.")
+
         # Check that the price_item argument is 'price for this Cash class
         if price_item != 'price':
             raise ValueError(
@@ -878,7 +1008,7 @@ class Cash(Asset):
         columns_to_keep = ["asset", "date_stamp", price_item]
         prices_df = prices_df[columns_to_keep]
 
-        tsp = TimeSeriesProcessor(prices_df=prices_df, reporting=reporting)
+        tsp = TimeSeriesProcessor(session=session, prices_df=prices_df)
 
         return tsp
 
@@ -1341,7 +1471,7 @@ class Share(Asset):
 
     # True of a share pays distributions such as dividends or interest, else
     # False. Default is False.
-    distributions = Column(Boolean, nullable=False, default=False)
+    distributions = Column(Boolean, nullable=False, default=False)  # pyright: ignore[reportAssignmentType]
 
     def __init__(self, name, issuer, currency, **kwargs):
         """Instance initialization."""
@@ -1349,7 +1479,6 @@ class Share(Asset):
         # domicile's currency
         if currency is None:
             currency = issuer.domicile.currency
-
 
         self.issuer = issuer
 
@@ -1359,11 +1488,13 @@ class Share(Asset):
 
         # Does the share pay distributions or not
         if "distributions" in kwargs:
-            self.distributions = kwargs.pop("distributions")
+            if not isinstance(kwargs["distributions"], bool):
+                raise TypeError("`distributions` must be a boolean.")
+            self.distributions: bool = kwargs.pop("distributions")
         else:
             # Not sure why the default isn't being set to False as specified in
             # the column attribute definition, so we do it here anyway
-            self.distributions = False
+            self.distributions: bool = False
 
         super().__init__(name, currency, **kwargs)
 
@@ -2502,15 +2633,32 @@ class ListedEquity(Listed):
         last_split = self.get_last_split()
         return last_split.date_stamp
 
-    def get_time_series_processor(self, price_item="close", reporting: bool=False):
+    def get_time_series_processor(
+        self, 
+        price_item: str = "close", 
+        keep_list_identifier: str = "identity_code",
+        keep_list: list[str] = [],
+        reporting: bool = False
+    ) -> TimeSeriesProcessor:
         """Return a TimeSeriesProcessor for this asset.
 
         Parameters
         ----------
         price_item : str, optional
-            The specific item of price such as 'close', 'open', `high`, or
-            `low`. The selected price item will be renamed to "price" for the
-            processor. The default is 'close'.
+            The price item to use for listed assets. These could be 'open',
+            'close', 'high' or 'low' depending on the available data. Default is
+            'close'.
+        keep_list_identifier : str, optional
+            The attribute name of the asset instances to use for identifying
+            them in the keep list. Default is "identity_code". See the
+            ``asset.get_asset_dict`` method for more details on available
+            identifiers.
+        keep_list : list of asset_base.asset.AssetBase, optional
+            A list of asset identifiers corresponding to the attribute specified
+            by ``keep_list_identifier``. Please see the asset.Asset and polymorphic
+            child classes for valid identifiers to use with each class. The
+            'identity_code' attribute is generally preferred as it is common
+            across all asset types.
         reporting : bool, optional
             Whether to enable reporting mode in the ``TimeSeriesProcessor``.
             Default is False.
@@ -2523,13 +2671,29 @@ class ListedEquity(Listed):
             series. The `asset` column is set to this ``ListedEquity``
             instance.
 
-
         Raises
         ------
         ValueError
             If the ``price_item`` argument is not a column in the end-of-day
             price series.
         """
+        # Type checking
+        if not isinstance(price_item, str):
+            raise TypeError("`price_item` must be a string.")
+        if not isinstance(keep_list_identifier, str):
+            raise TypeError("`keep_list_identifier` must be a string.")
+        if not isinstance(keep_list, list):
+            raise TypeError("`keep_list` must be a list.")
+        if not all(isinstance(item, str) for item in keep_list):
+            raise TypeError("All items in `keep_list` must be strings.")
+        if not isinstance(reporting, bool):
+            raise TypeError("`reporting` must be a boolean.")
+        
+        # Get the object's database session 
+        session = object_session(self)
+        if session is None:
+            raise ValueError("The asset is not attached to a database session.")
+        
         # Get EOD prices and do not handle the EODSeriesNoData exception here as
         # the processor cannot be created without price data. The exception
         # should be handled by the caller.
@@ -2568,7 +2732,6 @@ class ListedEquity(Listed):
                 dividends_df = dividends_df[columns_to_keep]
                 # Add dividend column as a copy of unadjusted_value
                 dividends_df["dividend"] = dividends_df["unadjusted_value"]
-            
 
         # Get splits
         try:
@@ -2581,7 +2744,14 @@ class ListedEquity(Listed):
             splits_df = splits_df[columns_to_keep]
 
         # Create and return the processor
-        tsp = TimeSeriesProcessor(prices_df, dividends_df, splits_df, reporting=reporting)
+        tsp = TimeSeriesProcessor(
+            session=session,
+            prices_df=prices_df, 
+            dividends_df=dividends_df, 
+            splits_df=splits_df,
+            keep_list_identifier=keep_list_identifier,
+            keep_list=keep_list,
+            reporting=reporting)
 
         return tsp
 

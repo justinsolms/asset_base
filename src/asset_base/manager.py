@@ -62,6 +62,7 @@ See also
 """
 import logging
 import datetime
+from collections.abc import Sequence
 import pandas as pd
 
 from sqlalchemy import String
@@ -76,6 +77,8 @@ from asset_base.common import Base, SQLiteSession, TestSession
 from asset_base.entity import Domicile, Exchange
 from asset_base.asset import Asset, ExchangeTradeFund, Forex, ListedEquity, Currency, Cash, Listed
 from asset_base.time_series_processor import TimeSeriesProcessor
+
+from asset_base.asset import get_asset_dict
 
 
 # Get module-named logger.
@@ -555,15 +558,19 @@ class ManagerBase(object):
     # dataframe of mixed currency time series.
 
     def get_time_series_processor(
-        self, asset_list:list[Asset], cash_currency_ticker:str|None=None, 
-        price_item:str="close", keep_list=None, reporting:bool=False):
+        self, asset_list:Sequence[Asset], cash_currency_ticker:str|None=None,
+        price_item:str="close", 
+        # FIXME: Add keep_list_identifier 
+        keep_list_identifier: str = "identity_code",
+        keep_list: list[str]=[], 
+        reporting: bool=False):
         """Get a time series processor for a list of assets.
 
 
         Parameters
         ----------
-        asset_list : list of asset_base.asset.AssetBase
-            List of ``Asset`` (or polymorph) instances.
+        asset_list : sequence of asset_base.asset.Asset
+            Sequence of ``Asset`` (or polymorph) instances.
         cash_currency_ticker : str, optional
             ISO 4217 3-letter currency ticker for the single cash asset to
             include. There must be exactly none or one ``Cash`` asset in this
@@ -574,11 +581,17 @@ class ManagerBase(object):
             The price item to use for listed assets. These could be 'open',
             'close', 'high' or 'low' depending on the available data. Default is
             'close'.
+        keep_list_identifier : str, optional
+            The attribute name of the asset instances to use for identifying
+            them in the keep list. Default is "identity_code". See the
+            ``asset.get_asset_dict`` method for more details on available
+            identifiers.
         keep_list : list of asset_base.asset.AssetBase, optional
-            List of ``Asset`` (or polymorph) instances to retain in the
-            returned ``TimeSeriesProcessor`` regardless of any criteria that
-            would otherwise cause them to be dropped during processing. Must
-            be a subset of ``asset_list``. Default is ``None``.
+            A list of asset identifiers corresponding to the attribute specified
+            by ``keep_list_identifier``. Please see the asset.Asset and polymorphic
+            child classes for valid identifiers to use with each class. The
+            'identity_code' attribute is generally preferred as it is common
+            across all asset types.
         reporting : bool, optional
             Whether to enable reporting mode in the ``TimeSeriesProcessor``.
             Default is False.
@@ -587,10 +600,10 @@ class ManagerBase(object):
         -------
         .time_series_processor.TimeSeriesProcessor
             A TimeSeriesProcessor instance with time-series data loaded for all
-            assets referenced in ``asset_list`` and the cash asset
-            if specified by ``cash_currency_ticker``. The time-series data is
-            not yet processed or adjusted for corporate actions. This is left to
-            the caller to run the full processing pipeline via
+            assets referenced in ``asset_list`` and the cash asset if specified
+            by ``cash_currency_ticker``. The time-series data is not yet
+            processed or adjusted for corporate actions. This is left to the
+            caller to run the full processing pipeline via
             ``TimeSeriesProcessor.process()`` method.
 
         Notes
@@ -671,6 +684,8 @@ class ManagerBase(object):
             try:
                 tsp = asset.get_time_series_processor(
                     price_item=price_item, 
+                    keep_list_identifier=keep_list_identifier,
+                    keep_list=keep_list,
                     reporting=reporting
                 )
             except EODSeriesNoData:
@@ -697,7 +712,6 @@ class ManagerBase(object):
             cash_tsp = cash_asset.get_time_series_processor(
                 date_index=date_index, 
                 price_item="price",  # For cash there are only "price" items available
-                reporting=reporting
             )
             tsp_all = TimeSeriesProcessor.concat([non_cash_tsp, cash_tsp])
         else:
@@ -711,65 +725,47 @@ class ManagerBase(object):
     def get_asset_dict(self, by: str, identifier_list):
         """Get a dict of assets based on a list of identity codes.
 
-        This is the main lookup path from persisted semantic identifiers to
-        live ``Asset`` instances. It intentionally uses ``identity_code``
-        rather than the current time-series ``identity`` payload.
+        This is the main lookup path from persisted semantic identifiers to live
+        ``Asset`` instances. It intentionally uses ``identity_code`` rather than
+        the current time-series ``identity`` payload.
 
         Parameters
         ----------
         by : str
             The attribute to use for looking up assets. Valid strings are:
-            'identity_code', 'isin'.
+            'identity_code':
+                The unique identity code for the asset. Common across all asset
+                types.
+            'isin':
+                The International Securities Identification Number (ISIN) for the
+                asset. Specific to listed securities.
         identifier_list : list of str
-            A list of asset identifiers corresponding to the attribute specified by ``by``.
+            A list of asset identifiers corresponding to the attribute specified
+            by ``by``. Please see the asset.Asset and polymorphic child classes
+            for valid identifiers to use with each class. The 'identity_code'
+            attribute is generally preferred as it is common across all asset
+            types.
 
         Returns
         -------
         dict
             Mapping of the requested identifier strings to ``Asset`` (or
-            polymorphic child) instances found in the current session.
-            Unknown or malformed identifiers are skipped with a warning.
+            polymorphic child) instances found in the current session. Unknown
+            or malformed identifiers are skipped with a warning.
+            
+        Raises
+        ------
+        TimeSeriesNoData
+            If no assets are found for the provided identifier list.
+            
+        Note
+        ----
+        This method uses the ``get_asset_dict`` function from the asset module
+        to perform the lookup and will raise ``TimeSeriesNoData`` if no assets
+        are found for the provided identifier list.
+            
         """
-        # Bulk query all assets at once with optimized polymorphic loading
-        from sqlalchemy.orm import with_polymorphic
-
-        # Use with_polymorphic to optimize joined table inheritance queries
-        # This did not really speed things up much.
-        match by:
-            case "identity_code":
-                poly_asset = with_polymorphic(Asset, '*')
-                filter_attr = poly_asset.identity_code
-            case "isin":
-                poly_asset = with_polymorphic(Listed, '*')
-                filter_attr = poly_asset.isin
-            case _:
-                raise ValueError(f"Unsupported lookup attribute: {by}")
-
-        assets = self.session.query(poly_asset).filter(
-            filter_attr.in_(identifier_list)
-        ).all()
-
-        # Build dict from results
-        asset_dict = {getattr(asset, by): asset for asset in assets}
-
-        # Check for missing identifiers and log warnings
-        found_identifiers = set(asset_dict.keys())
-        requested_identifiers = set(identifier_list)
-        missing_identifiers = requested_identifiers - found_identifiers
-
-        for missing_identifier in missing_identifiers:
-            logger.warning(
-                "No asset found for %s %s", by, missing_identifier)
-
-        # Raise an error if no assets were found for any of the provided
-        # identity codes
-        if not asset_dict:
-            raise TimeSeriesNoData(
-                f"No assets found for the provided {by} list."
-            )
-
-        return asset_dict
-
+        return get_asset_dict(self.session, by, identifier_list)
 
 class Manager(ManagerBase):
     """A context manager that manages the AssetBase session opening and closing.

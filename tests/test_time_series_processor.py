@@ -118,6 +118,24 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             self.test_split_df.reset_index(drop=True)
         )
 
+    def test_keep_list_is_copied_and_validated(self):
+        keep_list = ['TEST:B', 'TEST:A', 'TEST:B']
+        tsp = TimeSeriesProcessor(self.clean_test_price_df, keep_list=keep_list)
+        keep_list.append('TEST:C')
+        self.assertEqual(tsp._keep_list, ['TEST:B', 'TEST:A', 'TEST:B'])
+
+        replacement = ['TEST:C', 'TEST:A']
+        tsp.set_keep_list(replacement)
+        replacement.clear()
+        self.assertEqual(tsp._keep_list, ['TEST:C', 'TEST:A'])
+        tsp.set_keep_list(None)
+        self.assertEqual(tsp._keep_list, [])
+
+        with self.assertRaises(TypeError):
+            TimeSeriesProcessor(self.clean_test_price_df, keep_list={'TEST:A'})
+        with self.assertRaises(TypeError):
+            tsp.set_keep_list(('TEST:A',))
+
     def test_init_rejects_identity_code_only_columns(self):
         """Strict schema: constructor rejects legacy identity_code-only input."""
         legacy_price_df = pd.DataFrame({
@@ -229,7 +247,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
         # Shuffle the price DataFrame by random sampling to test ordering
         shuffled_price_df = self.clean_test_price_df.sample(frac=1).reset_index(drop=True)
         self.tsp_dirty._prices_df = shuffled_price_df
-        self.tsp_dirty._normalize_and_order_dates()
+        self.tsp_dirty._rank_by_assets_and_dates()
         pd.testing.assert_frame_equal(
             self.tsp_dirty._prices_df.reset_index(drop=True),
             self.clean_test_price_df.sort_values(by=['asset', 'date_stamp']).reset_index(drop=True)
@@ -787,6 +805,26 @@ class TestTimeSeriesProcessor(unittest.TestCase):
         self.assertEqual(tsp_combined._prices_df['asset'].nunique(), 2)
         self.assertIn('TEST:A', tsp_combined._prices_df['asset'].values)
         self.assertIn('TEST:B', tsp_combined._prices_df['asset'].values)
+
+    def test_concat_combines_keep_lists_and_reporting(self):
+        tsp_a = TimeSeriesProcessor(
+            self.clean_test_price_df, keep_list=['TEST:B', 'TEST:A'], reporting=True
+        )
+        tsp_b = TimeSeriesProcessor(
+            self.clean_test_price_df, keep_list=['TEST:A', 'TEST:C'], reporting=True
+        )
+
+        combined = TimeSeriesProcessor.concat([tsp_a, tsp_b])
+        self.assertEqual(combined._keep_list, ['TEST:B', 'TEST:A', 'TEST:C'])
+        self.assertTrue(combined.reporting)
+
+        tsp_b.reporting = False
+        with self.assertRaisesRegex(ValueError, "same reporting"):
+            TimeSeriesProcessor.concat([tsp_a, tsp_b])
+
+    def test_concat_empty_list(self):
+        with self.assertRaisesRegex(ValueError, "tsp_list cannot be empty"):
+            TimeSeriesProcessor.concat([])
 
     def test_concat_with_dividends(self):
         """Test concatenation when dividends are present."""
