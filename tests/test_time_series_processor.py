@@ -155,23 +155,16 @@ class TestTimeSeriesProcessor(unittest.TestCase):
         keep_list = ['TEST:B', 'TEST:A', 'TEST:B']
         tsp = self.make_tsp(self.clean_test_price_df, keep_list=keep_list)
         keep_list.append('TEST:C')
-        self.assertEqual(tsp._keep_list, [self.assets[code] for code in ['TEST:B', 'TEST:A', 'TEST:B']])
-
-        replacement = ['TEST:C', 'TEST:A']
-        tsp.set_keep_list(replacement)
-        replacement.clear()
-        self.assertEqual(tsp._keep_list, [self.assets['TEST:C'], self.assets['TEST:A']])
-        tsp.set_keep_list(None)
-        self.assertEqual(tsp._keep_list, [])
+        self.assertCountEqual(tsp._keep_list, [self.assets['TEST:A'], self.assets['TEST:B']])
 
         with self.assertRaises(TypeError):
             self.make_tsp(self.clean_test_price_df, keep_list={'TEST:A'})
         with self.assertRaises(TypeError):
-            tsp.set_keep_list(('TEST:A',))
+            self.make_tsp(self.clean_test_price_df, keep_list=('TEST:A',))
         with self.assertRaises(TypeError):
-            tsp.set_keep_list([1])
+            self.make_tsp(self.clean_test_price_df, keep_list=[1])
         with self.assertRaises(TimeSeriesNoData):
-            tsp.set_keep_list(['UNKNOWN'])
+            self.make_tsp(self.clean_test_price_df, keep_list=['UNKNOWN'])
 
     def test_init_rejects_string_asset_values(self):
         prices = pd.DataFrame({
@@ -286,6 +279,25 @@ class TestTimeSeriesProcessor(unittest.TestCase):
         self.assertLess(nan_count_after, nan_count_before)
         # Test that there are no NaNs after dropping
         self.assertFalse(self.tsp_dirty._prices_df['price'].isna().any())
+
+    def test_dropna_prices_preserves_keep_list_assets(self):
+        prices = pd.DataFrame({
+            'asset': ['TEST:A', 'TEST:A', 'TEST:B', 'TEST:B'],
+            'date_stamp': pd.to_datetime([
+                '2024-01-01', '2024-01-02', '2024-01-01', '2024-01-02',
+            ]),
+            'price': [np.nan, 10.0, np.nan, 20.0],
+        })
+        tsp = self.make_tsp(prices, keep_list=['TEST:A'])
+
+        tsp._dropna_prices()
+
+        kept_rows = tsp._prices_df[tsp._prices_df['asset'] == self.assets['TEST:A']]
+        dropped_rows = tsp._prices_df[tsp._prices_df['asset'] == self.assets['TEST:B']]
+        self.assertEqual(len(kept_rows), 2)
+        self.assertTrue(kept_rows['price'].isna().any())
+        self.assertEqual(len(dropped_rows), 1)
+        self.assertFalse(dropped_rows['price'].isna().any())
 
     def test_normalize_and_order_dates(self):
         """Test date normalization and ordering method."""

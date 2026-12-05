@@ -164,9 +164,7 @@ def get_asset_dict(session: Session, by: str, identifier_list):
         raise TypeError("session must be a SQLAlchemy Session instance")
     if not isinstance(by, str):
         raise TypeError("by must be a string")
-    if not isinstance(identifier_list, list):
-        raise TypeError("identifier_list must be a list of strings")
-    if not all(isinstance(identifier, str) for identifier in identifier_list):
+    if not isinstance(identifier_list, list) or not all(isinstance(identifier, str) for identifier in identifier_list):
         raise TypeError("All elements in identifier_list must be strings")
     
     # Use with_polymorphic to optimize joined table inheritance queries
@@ -962,8 +960,11 @@ class Cash(Asset):
         return data_frame
 
     def get_time_series_processor(
-        self, date_index, price_item='price', keep_list_identifier="identity_code",
-        keep_list=None, reporting=False
+        self, date_index, 
+        price_item='price', 
+        keep_list_identifier="identity_code",
+        keep_list=None, 
+        reporting=False
     ) -> TimeSeriesProcessor:
         """Return a TimeSeriesProcessor for this asset.
 

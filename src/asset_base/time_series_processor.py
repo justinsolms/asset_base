@@ -130,7 +130,11 @@ class TimeSeriesProcessor():
         if not all(isinstance(item, str) for item in keep_list):
             raise TypeError("All items in keep_list must be strings")
         
-        self.set_keep_list(keep_list)
+        from .asset import get_asset_dict
+        self._keep_list = (
+            list(get_asset_dict(self.session, self._keep_list_identifier, keep_list).values())
+            if keep_list else []
+        )
         
         # Type check and reporting flag
         if not isinstance(reporting, bool):
@@ -201,28 +205,6 @@ class TimeSeriesProcessor():
         self._prices_df: pd.DataFrame = prices_df.copy()
         self._dividends_df: pd.DataFrame | None = (dividends_df.copy() if dividends_df is not None else None)
         self._splits_df: pd.DataFrame | None = (splits_df.copy() if splits_df is not None else None)
-
-    def set_keep_list(self, keep_list: list[str] | None) -> None:
-        """Set asset identifiers to retain regardless of later drop criteria.
-
-        Parameters
-        ----------
-        keep_list : list, optional
-            Identifiers using the configured ``keep_list_identifier``. Matching
-            assets are retained regardless of later drop criteria.
-        """
-        if keep_list is not None and not isinstance(keep_list, list):
-            raise TypeError("keep_list must be a list or None")
-        if keep_list is not None and not all(isinstance(item, str) for item in keep_list):
-            raise TypeError("All items in keep_list must be strings")
-        if not keep_list:
-            self._keep_list = []
-            return
-
-        from .asset import get_asset_dict
-
-        assets = get_asset_dict(self.session, by=self._keep_list_identifier, identifier_list=keep_list)
-        self._keep_list = [assets[identifier] for identifier in keep_list if identifier in assets]
 
     def process(self) -> None:
         """Execute all processing steps in order.
@@ -319,7 +301,8 @@ class TimeSeriesProcessor():
         """Drop samples with NaN prices."""
         group_list = []
         for asset, group in self._prices_df.groupby('asset'):
-            group = group.dropna(subset=['price'])
+            if asset not in self._keep_list:
+                group = group.dropna(subset=['price'])
             # Do not use update as it will not remove rows from the main DataFrame.
             # Instead create a brand new DataFrame without NaNs and assign it back.
             group_list.append(group)
