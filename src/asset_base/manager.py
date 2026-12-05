@@ -560,7 +560,6 @@ class ManagerBase(object):
     def get_time_series_processor(
         self, asset_list:Sequence[Asset], cash_currency_ticker:str|None=None,
         price_item:str="close", 
-        # FIXME: Add keep_list_identifier 
         keep_list_identifier: str = "identity_code",
         keep_list: list[str]=[], 
         reporting: bool=False):
@@ -586,15 +585,15 @@ class ManagerBase(object):
             them in the keep list. Default is "identity_code". See the
             ``asset.get_asset_dict`` method for more details on available
             identifiers.
-        keep_list : list of asset_base.asset.AssetBase, optional
+        keep_list : list of str, optional
             A list of asset identifiers corresponding to the attribute specified
             by ``keep_list_identifier``. Please see the asset.Asset and polymorphic
             child classes for valid identifiers to use with each class. The
             'identity_code' attribute is generally preferred as it is common
             across all asset types.
         reporting : bool, optional
-            Whether to enable reporting mode in the ``TimeSeriesProcessor``.
-            Default is False.
+            When True, retain missing price rows and assets with insufficient
+            samples during processing. Default is False.
 
         Returns
         -------
@@ -712,13 +711,13 @@ class ManagerBase(object):
             cash_tsp = cash_asset.get_time_series_processor(
                 date_index=date_index, 
                 price_item="price",  # For cash there are only "price" items available
+                keep_list_identifier=keep_list_identifier,
+                keep_list=keep_list,
+                reporting=reporting,
             )
             tsp_all = TimeSeriesProcessor.concat([non_cash_tsp, cash_tsp])
         else:
             tsp_all = non_cash_tsp
-
-        if keep_list:
-            tsp_all.set_keep_list(keep_list)
 
         return tsp_all
 

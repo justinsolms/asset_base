@@ -1189,8 +1189,8 @@ class TestCashGetTimeSeriesProcessor(TestBase):
             self.cash.get_time_series_processor()
 
     def test_get_time_series_processor_invalid_date_index_type(self):
-        """Test that invalid date_index type raises ValueError."""
-        with self.assertRaises(ValueError):
+        """Test that invalid date_index type raises TypeError."""
+        with self.assertRaises(TypeError):
             self.cash.get_time_series_processor(date_index=[1, 2, 3])
 
     def test_get_time_series_processor_empty_date_index_raises_error(self):
@@ -1280,7 +1280,8 @@ class TestListedEquityGetTimeSeriesProcessor(TestBase):
             isin=self.isin,
             exchange=self.exchange,
             ticker=self.ticker_symbol,
-            status=self.status
+            status=self.status,
+            distributions=True,
         )
         self.session.add(self.listed_equity)
         self.session.commit()

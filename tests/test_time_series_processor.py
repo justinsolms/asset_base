@@ -6,6 +6,10 @@ import numpy as np
 import pandas as pd
 from io import StringIO
 
+from asset_base.asset import Cash
+from asset_base.common import TestSession
+from asset_base.entity import Currency
+from asset_base.exceptions import TimeSeriesNoData
 from asset_base.time_series_processor import TimeSeriesProcessor
 
 
@@ -74,26 +78,55 @@ class TestTimeSeriesProcessor(unittest.TestCase):
     def setUp(self):
         """Set up test fixtures for each test method."""
         super().setUp()
+        self.test_session = TestSession()
+        self.session = self.test_session.session
+        codes = [self.identity_code, 'TEST:A', 'TEST:B', 'TEST:C', 'AAPL', 'MSFT']
+        self.assets = {
+            code: Cash(Currency(code, code, "")) for code in codes
+        }
+        self.session.add_all(self.assets.values())
+        self.session.flush()
+        for name in (
+            'test_price_df', 'clean_test_price_df', 'dirty_test_price_df',
+            'insufficient_test_price_df', 'test_dividend_df', 'test_split_df',
+        ):
+            frame = getattr(self, name).copy()
+            frame['asset'] = frame['asset'].map(self.assets)
+            setattr(self, name, frame)
         # Create fresh copies of the test data for each test
-        self.tsp_clean = TimeSeriesProcessor(
+        self.tsp_clean = self.make_tsp(
             self.clean_test_price_df.copy(),
             self.test_dividend_df.copy(),
             self.test_split_df.copy())
-        self.tsp_dirty = TimeSeriesProcessor(
+        self.tsp_dirty = self.make_tsp(
             self.dirty_test_price_df.copy(),
             self.test_dividend_df.copy(),
             self.test_split_df.copy())
 
-        self.tsp_insufficient = TimeSeriesProcessor(
+        self.tsp_insufficient = self.make_tsp(
             self.insufficient_test_price_df.copy(),
             self.test_dividend_df.copy(),
             self.test_split_df.copy())
 
     def tearDown(self):
         """Clean up after each test method."""
-        # Clear any instance variables
-        pass
+        self.test_session.close()
         super().tearDown()
+
+    def make_tsp(self, prices_df, dividends_df=None, splits_df=None, **kwargs):
+        def asset_frame(frame):
+            if frame is None or 'asset' not in frame:
+                return frame
+            frame = frame.copy()
+            frame['asset'] = frame['asset'].map(
+                lambda value: self.assets[value] if isinstance(value, str) else value
+            )
+            return frame
+
+        return TimeSeriesProcessor(
+            self.session, asset_frame(prices_df), asset_frame(dividends_df),
+            asset_frame(splits_df), **kwargs
+        )
 
     def test_show_price_df_fixture(self):
         """Print the price fixture DataFrame for visual inspection."""
@@ -120,21 +153,33 @@ class TestTimeSeriesProcessor(unittest.TestCase):
 
     def test_keep_list_is_copied_and_validated(self):
         keep_list = ['TEST:B', 'TEST:A', 'TEST:B']
-        tsp = TimeSeriesProcessor(self.clean_test_price_df, keep_list=keep_list)
+        tsp = self.make_tsp(self.clean_test_price_df, keep_list=keep_list)
         keep_list.append('TEST:C')
-        self.assertEqual(tsp._keep_list, ['TEST:B', 'TEST:A', 'TEST:B'])
+        self.assertEqual(tsp._keep_list, [self.assets[code] for code in ['TEST:B', 'TEST:A', 'TEST:B']])
 
         replacement = ['TEST:C', 'TEST:A']
         tsp.set_keep_list(replacement)
         replacement.clear()
-        self.assertEqual(tsp._keep_list, ['TEST:C', 'TEST:A'])
+        self.assertEqual(tsp._keep_list, [self.assets['TEST:C'], self.assets['TEST:A']])
         tsp.set_keep_list(None)
         self.assertEqual(tsp._keep_list, [])
 
         with self.assertRaises(TypeError):
-            TimeSeriesProcessor(self.clean_test_price_df, keep_list={'TEST:A'})
+            self.make_tsp(self.clean_test_price_df, keep_list={'TEST:A'})
         with self.assertRaises(TypeError):
             tsp.set_keep_list(('TEST:A',))
+        with self.assertRaises(TypeError):
+            tsp.set_keep_list([1])
+        with self.assertRaises(TimeSeriesNoData):
+            tsp.set_keep_list(['UNKNOWN'])
+
+    def test_init_rejects_string_asset_values(self):
+        prices = pd.DataFrame({
+            'asset': ['TEST:A'], 'date_stamp': [pd.Timestamp('2020-01-01')],
+            'price': [1.0],
+        })
+        with self.assertRaisesRegex(TypeError, "asset.Asset instance"):
+            TimeSeriesProcessor(self.session, prices)
 
     def test_init_rejects_identity_code_only_columns(self):
         """Strict schema: constructor rejects legacy identity_code-only input."""
@@ -145,7 +190,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
         })
 
         with self.assertRaises(ValueError) as context:
-            TimeSeriesProcessor(legacy_price_df)
+            self.make_tsp(legacy_price_df)
 
         self.assertIn("missing required columns", str(context.exception))
         self.assertIn("asset", str(context.exception))
@@ -158,7 +203,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'price': [100.0, 101.0, 102.0],
         })
 
-        tsp = TimeSeriesProcessor(price_df)
+        tsp = self.make_tsp(price_df)
 
         self.assertIn('asset', tsp._prices_df.columns)
 
@@ -329,7 +374,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'date_stamp': pd.date_range('2020-01-01', periods=5, freq='D'),
             'price': [100.0, 101.0, 102.0, 103.0, 104.0]
         })
-        tsp = TimeSeriesProcessor(price_df, dividends_df=None, splits_df=None)
+        tsp = self.make_tsp(price_df, dividends_df=None, splits_df=None)
         tsp._apply_corporate_actions()
 
         # Should have dividend and split_ratio columns filled with defaults
@@ -364,7 +409,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'date_stamp': [pd.Timestamp('2020-01-03')],
             'unadjusted_value': [2.0]
         })
-        tsp = TimeSeriesProcessor(price_df, dividends_df=dividend_df, splits_df=None)
+        tsp = self.make_tsp(price_df, dividends_df=dividend_df, splits_df=None)
         tsp._apply_corporate_actions()
 
         # Check dividend column
@@ -402,7 +447,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'numerator': [2.0],
             'denominator': [1.0]
         })
-        tsp = TimeSeriesProcessor(price_df, dividends_df=None, splits_df=split_df)
+        tsp = self.make_tsp(price_df, dividends_df=None, splits_df=split_df)
         tsp._apply_corporate_actions()
 
         # Check split_ratio column
@@ -446,7 +491,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'numerator': [2.0],
             'denominator': [1.0]
         })
-        tsp = TimeSeriesProcessor(price_df, dividends_df=dividend_df, splits_df=split_df)
+        tsp = self.make_tsp(price_df, dividends_df=dividend_df, splits_df=split_df)
         tsp._apply_corporate_actions()
 
         # Check dividend and split columns
@@ -500,17 +545,17 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'numerator': [2.0],
             'denominator': [1.0]
         })
-        tsp = TimeSeriesProcessor(price_df, dividends_df=dividend_df, splits_df=split_df)
+        tsp = self.make_tsp(price_df, dividends_df=dividend_df, splits_df=split_df)
         tsp._apply_corporate_actions()
 
         # TEST:A should have dividend on day 2
-        test_a = tsp._prices_df[tsp._prices_df['asset'] == 'TEST:A']
+        test_a = tsp._prices_df[tsp._prices_df['asset'] == self.assets['TEST:A']]
         np.testing.assert_array_almost_equal(
             test_a['dividend'].values, [0.0, 1.0, 0.0], decimal=6
         )
 
         # TEST:B should have split on day 2
-        test_b = tsp._prices_df[tsp._prices_df['asset'] == 'TEST:B']
+        test_b = tsp._prices_df[tsp._prices_df['asset'] == self.assets['TEST:B']]
         np.testing.assert_array_almost_equal(
             test_b['split_ratio'].values, [1.0, 2.0, 1.0], decimal=6
         )
@@ -534,7 +579,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'numerator': [2.0],
             'denominator': [1.0]
         })
-        tsp = TimeSeriesProcessor(price_df, dividends_df=dividend_df, splits_df=split_df)
+        tsp = self.make_tsp(price_df, dividends_df=dividend_df, splits_df=split_df)
         tsp._apply_corporate_actions()
 
         # On day 3, both dividend and split occur
@@ -546,24 +591,20 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             decimal=6
         )
 
-    def test_apply_corporate_actions_multiple_dividends_same_day(self):
-        """Test corporate actions with multiple dividends on the same day (aggregation)."""
+    def test_init_rejects_multiple_dividends_same_day(self):
+        """The constructor rejects duplicate asset-date pairs."""
         price_df = pd.DataFrame({
             'asset': ['TEST:A'] * 3,
             'date_stamp': pd.date_range('2020-01-01', periods=3, freq='D'),
             'price': [100.0, 101.0, 102.0]
         })
-        # Two dividends on day 2 (should be aggregated)
         dividend_df = pd.DataFrame({
             'asset': ['TEST:A', 'TEST:A'],
             'date_stamp': [pd.Timestamp('2020-01-02'), pd.Timestamp('2020-01-02')],
             'unadjusted_value': [1.0, 0.5]
         })
-        tsp = TimeSeriesProcessor(price_df, dividends_df=dividend_df, splits_df=None)
-        tsp._apply_corporate_actions()
-
-        # Should aggregate to 1.5
-        self.assertAlmostEqual(tsp._prices_df.iloc[1]['dividend'], 1.5, places=6)
+        with self.assertRaisesRegex(ValueError, "duplicate asset-date_stamp"):
+            self.make_tsp(price_df, dividends_df=dividend_df, splits_df=None)
 
     def test_apply_corporate_actions_reverse_split(self):
         """Test corporate actions with a reverse split (1-for-5)."""
@@ -579,7 +620,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'numerator': [1.0],
             'denominator': [5.0]
         })
-        tsp = TimeSeriesProcessor(price_df, dividends_df=None, splits_df=split_df)
+        tsp = self.make_tsp(price_df, dividends_df=None, splits_df=split_df)
         tsp._apply_corporate_actions()
 
         # Check split_ratio = 1/5 = 0.2
@@ -602,7 +643,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'numerator': [2.0],
             'denominator': [0.0]
         })
-        tsp = TimeSeriesProcessor(price_df, dividends_df=None, splits_df=split_df)
+        tsp = self.make_tsp(price_df, dividends_df=None, splits_df=split_df)
 
         with self.assertRaises(ValueError) as context:
             tsp._apply_corporate_actions()
@@ -615,7 +656,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
         # Use the fixture data which has known dividends and splits
         # Note: fixture data contains NaN prices for weekends/holidays, which means
         # some trading days will have NaN prev_price and thus NaN total_return
-        tsp = TimeSeriesProcessor(
+        tsp = self.make_tsp(
             self.clean_test_price_df.copy(),
             self.test_dividend_df.copy(),
             self.test_split_df.copy()
@@ -668,7 +709,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'numerator': [2.0],
             'denominator': [1.0]
         })
-        tsp = TimeSeriesProcessor(price_df, dividends_df=dividend_df, splits_df=split_df)
+        tsp = self.make_tsp(price_df, dividends_df=dividend_df, splits_df=split_df)
         tsp.process()
 
         # Get the full dataframe
@@ -694,7 +735,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'date_stamp': pd.date_range('2020-01-01', periods=12, freq='D'),
             'price': [100.0 + i for i in range(12)]
         })
-        tsp = TimeSeriesProcessor(price_df, dividends_df=None, splits_df=None)
+        tsp = self.make_tsp(price_df, dividends_df=None, splits_df=None)
         tsp.process()
 
         result_df = tsp.get_raw_price_info_dataframe()
@@ -712,7 +753,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'date_stamp': pd.date_range('2020-01-01', periods=12, freq='D'),
             'price': [100.0 + i for i in range(12)]
         })
-        tsp = TimeSeriesProcessor(price_df, dividends_df=None, splits_df=None)
+        tsp = self.make_tsp(price_df, dividends_df=None, splits_df=None)
         tsp.process()
 
         result_df = tsp.get_raw_price_info_dataframe()
@@ -740,7 +781,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'date_stamp': pd.date_range('2020-01-01', periods=25, freq='D').tolist() * 2,
             'price': [100.0 + i for i in range(25)] + [200.0 + i*2 for i in range(25)]
         })
-        tsp = TimeSeriesProcessor(price_df, dividends_df=None, splits_df=None)
+        tsp = self.make_tsp(price_df, dividends_df=None, splits_df=None)
         tsp.process()
 
         pivoted = tsp.get_pivoted_price_info_dataframes_dict()
@@ -764,7 +805,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'date_stamp': pd.date_range('2020-01-01', periods=12, freq='D'),
             'price': [100.0 + i for i in range(12)]
         })
-        tsp = TimeSeriesProcessor(price_df, dividends_df=None, splits_df=None)
+        tsp = self.make_tsp(price_df, dividends_df=None, splits_df=None)
         tsp.process()
 
         pivoted = tsp.get_pivoted_price_info_dataframes_dict()
@@ -786,7 +827,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'date_stamp': pd.date_range('2020-01-01', periods=3, freq='D'),
             'price': [100.0, 101.0, 102.0]
         })
-        tsp_a = TimeSeriesProcessor(price_df_a, dividends_df=None, splits_df=None)
+        tsp_a = self.make_tsp(price_df_a, dividends_df=None, splits_df=None)
 
         # Create second processor with TEST:B
         price_df_b = pd.DataFrame({
@@ -794,7 +835,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'date_stamp': pd.date_range('2020-01-01', periods=3, freq='D'),
             'price': [200.0, 202.0, 204.0]
         })
-        tsp_b = TimeSeriesProcessor(price_df_b, dividends_df=None, splits_df=None)
+        tsp_b = self.make_tsp(price_df_b, dividends_df=None, splits_df=None)
 
         # Concatenate
         tsp_combined = TimeSeriesProcessor.concat([tsp_a, tsp_b])
@@ -803,24 +844,90 @@ class TestTimeSeriesProcessor(unittest.TestCase):
         self.assertIsInstance(tsp_combined, TimeSeriesProcessor)
         self.assertEqual(len(tsp_combined._prices_df), 6)
         self.assertEqual(tsp_combined._prices_df['asset'].nunique(), 2)
-        self.assertIn('TEST:A', tsp_combined._prices_df['asset'].values)
-        self.assertIn('TEST:B', tsp_combined._prices_df['asset'].values)
+        self.assertIn(self.assets['TEST:A'], tsp_combined._prices_df['asset'].values)
+        self.assertIn(self.assets['TEST:B'], tsp_combined._prices_df['asset'].values)
 
     def test_concat_combines_keep_lists_and_reporting(self):
-        tsp_a = TimeSeriesProcessor(
+        tsp_a = self.make_tsp(
             self.clean_test_price_df, keep_list=['TEST:B', 'TEST:A'], reporting=True
         )
-        tsp_b = TimeSeriesProcessor(
-            self.clean_test_price_df, keep_list=['TEST:A', 'TEST:C'], reporting=True
-        )
+        prices_b = self.clean_test_price_df.copy()
+        prices_b['asset'] = self.assets['TEST:B']
+        tsp_b = self.make_tsp(prices_b, keep_list=['TEST:A', 'TEST:C'], reporting=True)
 
         combined = TimeSeriesProcessor.concat([tsp_a, tsp_b])
-        self.assertEqual(combined._keep_list, ['TEST:B', 'TEST:A', 'TEST:C'])
+        self.assertIs(combined.session, self.session)
+        self.assertEqual(combined._keep_list_identifier, 'identity_code')
+        self.assertEqual(combined._keep_list, [self.assets[code] for code in ['TEST:B', 'TEST:A', 'TEST:C']])
+        pd.testing.assert_frame_equal(
+            combined._prices_df, pd.concat([tsp_a._prices_df, tsp_b._prices_df], ignore_index=True)
+        )
         self.assertTrue(combined.reporting)
 
         tsp_b.reporting = False
         with self.assertRaisesRegex(ValueError, "same reporting"):
             TimeSeriesProcessor.concat([tsp_a, tsp_b])
+
+    def test_concat_preserves_corporate_action_frames_and_empty_frames(self):
+        prices_a = pd.DataFrame({
+            'asset': ['TEST:A'] * 3,
+            'date_stamp': pd.date_range('2020-01-01', periods=3),
+            'price': [10.0, 11.0, 12.0],
+        })
+        prices_b = prices_a.assign(asset='TEST:B')
+        dividends = pd.DataFrame({
+            'asset': ['TEST:A'], 'date_stamp': [pd.Timestamp('2020-01-02')],
+            'unadjusted_value': [1.5],
+        })
+        splits = pd.DataFrame({
+            'asset': ['TEST:B'], 'date_stamp': [pd.Timestamp('2020-01-03')],
+            'numerator': [2.0], 'denominator': [1.0],
+        })
+        a = self.make_tsp(prices_a, dividends_df=dividends, splits_df=splits.iloc[:0])
+        b = self.make_tsp(prices_b, dividends_df=dividends.iloc[:0], splits_df=splits)
+        combined = TimeSeriesProcessor.concat([a, b])
+        pd.testing.assert_frame_equal(combined._dividends_df, a._dividends_df)
+        pd.testing.assert_frame_equal(combined._splits_df, b._splits_df)
+        empty_combined = TimeSeriesProcessor.concat([
+            self.make_tsp(prices_a, dividends_df=dividends.iloc[:0], splits_df=splits.iloc[:0]),
+            self.make_tsp(prices_b),
+        ])
+        self.assertTrue(empty_combined._dividends_df.empty)
+        self.assertTrue(empty_combined._splits_df.empty)
+
+    def test_concat_rejects_mismatched_configuration(self):
+        first = self.make_tsp(self.clean_test_price_df)
+        other_identifier = self.make_tsp(self.clean_test_price_df, keep_list_identifier='isin')
+        with self.assertRaisesRegex(ValueError, "same keep_list_identifier"):
+            TimeSeriesProcessor.concat([first, other_identifier])
+        other_session = TestSession()
+        try:
+            second = TimeSeriesProcessor(other_session.session, first._prices_df)
+            with self.assertRaisesRegex(ValueError, "same session"):
+                TimeSeriesProcessor.concat([first, second])
+        finally:
+            other_session.close()
+
+    def test_reporting_preserves_missing_rows_and_insufficient_assets(self):
+        prices = pd.DataFrame({
+            'asset': ['TEST:A'] * 5 + ['TEST:B'] * 5,
+            'date_stamp': list(pd.date_range('2020-01-01', periods=5)) * 2,
+            'price': [10.0, float('nan'), 12.0, 13.0, 14.0] + [20.0] * 5,
+        })
+        reporting = self.make_tsp(prices, reporting=True)
+        reporting.process()
+        self.assertEqual(len(reporting._prices_df), 10)
+        self.assertEqual(reporting._prices_df['price'].isna().sum(), 1)
+        self.assertEqual(set(reporting.get_pivoted_price_info_dataframes_dict()['price'].columns),
+                         {self.assets['TEST:A'], self.assets['TEST:B']})
+        normal = self.make_tsp(prices)
+        with self.assertRaisesRegex(ValueError, "No asset has sufficient data"):
+            normal.process()
+        kept = self.make_tsp(prices, keep_list=['TEST:A', 'TEST:B'])
+        kept.process()
+        self.assertEqual(len(kept._prices_df), 9)
+        self.assertFalse(kept._prices_df['price'].isna().any())
+        self.assertEqual(set(kept._prices_df['asset']), {self.assets['TEST:A'], self.assets['TEST:B']})
 
     def test_concat_empty_list(self):
         with self.assertRaisesRegex(ValueError, "tsp_list cannot be empty"):
@@ -839,7 +946,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'date_stamp': [pd.Timestamp('2020-01-02')],
             'unadjusted_value': [1.0]
         })
-        tsp_a = TimeSeriesProcessor(price_df_a, dividends_df=dividend_df_a, splits_df=None)
+        tsp_a = self.make_tsp(price_df_a, dividends_df=dividend_df_a, splits_df=None)
 
         # Second processor with dividend
         price_df_b = pd.DataFrame({
@@ -852,7 +959,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'date_stamp': [pd.Timestamp('2020-01-03')],
             'unadjusted_value': [2.0]
         })
-        tsp_b = TimeSeriesProcessor(price_df_b, dividends_df=dividend_df_b, splits_df=None)
+        tsp_b = self.make_tsp(price_df_b, dividends_df=dividend_df_b, splits_df=None)
 
         # Concatenate
         tsp_combined = TimeSeriesProcessor.concat([tsp_a, tsp_b])
@@ -860,8 +967,8 @@ class TestTimeSeriesProcessor(unittest.TestCase):
         # Verify dividends are combined
         self.assertIsNotNone(tsp_combined._dividends_df)
         self.assertEqual(len(tsp_combined._dividends_df), 2)
-        self.assertIn('TEST:A', tsp_combined._dividends_df['asset'].values)
-        self.assertIn('TEST:B', tsp_combined._dividends_df['asset'].values)
+        self.assertIn(self.assets['TEST:A'], tsp_combined._dividends_df['asset'].values)
+        self.assertIn(self.assets['TEST:B'], tsp_combined._dividends_df['asset'].values)
 
     def test_concat_with_splits(self):
         """Test concatenation when splits are present."""
@@ -877,7 +984,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'numerator': [2.0],
             'denominator': [1.0]
         })
-        tsp_a = TimeSeriesProcessor(price_df_a, dividends_df=None, splits_df=split_df_a)
+        tsp_a = self.make_tsp(price_df_a, dividends_df=None, splits_df=split_df_a)
 
         # Second processor with split
         price_df_b = pd.DataFrame({
@@ -891,7 +998,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'numerator': [2.0],
             'denominator': [1.0]
         })
-        tsp_b = TimeSeriesProcessor(price_df_b, dividends_df=None, splits_df=split_df_b)
+        tsp_b = self.make_tsp(price_df_b, dividends_df=None, splits_df=split_df_b)
 
         # Concatenate
         tsp_combined = TimeSeriesProcessor.concat([tsp_a, tsp_b])
@@ -899,8 +1006,8 @@ class TestTimeSeriesProcessor(unittest.TestCase):
         # Verify splits are combined
         self.assertIsNotNone(tsp_combined._splits_df)
         self.assertEqual(len(tsp_combined._splits_df), 2)
-        self.assertIn('TEST:A', tsp_combined._splits_df['asset'].values)
-        self.assertIn('TEST:B', tsp_combined._splits_df['asset'].values)
+        self.assertIn(self.assets['TEST:A'], tsp_combined._splits_df['asset'].values)
+        self.assertIn(self.assets['TEST:B'], tsp_combined._splits_df['asset'].values)
 
     def test_concat_mixed_dividends_and_splits(self):
         """Test concatenation with mixed dividend/split presence."""
@@ -915,7 +1022,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'date_stamp': [pd.Timestamp('2020-01-02')],
             'unadjusted_value': [1.0]
         })
-        tsp_a = TimeSeriesProcessor(price_df_a, dividends_df=dividend_df_a, splits_df=None)
+        tsp_a = self.make_tsp(price_df_a, dividends_df=dividend_df_a, splits_df=None)
 
         # Second processor with split only
         price_df_b = pd.DataFrame({
@@ -929,7 +1036,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'numerator': [2.0],
             'denominator': [1.0]
         })
-        tsp_b = TimeSeriesProcessor(price_df_b, dividends_df=None, splits_df=split_df_b)
+        tsp_b = self.make_tsp(price_df_b, dividends_df=None, splits_df=split_df_b)
 
         # Third processor with neither
         price_df_c = pd.DataFrame({
@@ -937,7 +1044,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'date_stamp': pd.date_range('2020-01-01', periods=3, freq='D'),
             'price': [300.0, 303.0, 306.0]
         })
-        tsp_c = TimeSeriesProcessor(price_df_c, dividends_df=None, splits_df=None)
+        tsp_c = self.make_tsp(price_df_c, dividends_df=None, splits_df=None)
 
         # Concatenate
         tsp_combined = TimeSeriesProcessor.concat([tsp_a, tsp_b, tsp_c])
@@ -956,7 +1063,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'date_stamp': pd.date_range('2020-01-01', periods=3, freq='D'),
             'price': [100.0, 101.0, 102.0]
         })
-        tsp = TimeSeriesProcessor(price_df, dividends_df=None, splits_df=None)
+        tsp = self.make_tsp(price_df, dividends_df=None, splits_df=None)
 
         # Concatenate single processor
         tsp_combined = TimeSeriesProcessor.concat([tsp])
@@ -977,7 +1084,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'date_stamp': pd.date_range('2020-01-01', periods=3, freq='D'),
             'price': [100.0, 101.0, 102.0]
         })
-        tsp_a = TimeSeriesProcessor(price_df_a, dividends_df=None, splits_df=None)
+        tsp_a = self.make_tsp(price_df_a, dividends_df=None, splits_df=None)
 
         # Second processor with TEST:A on dates 4-6
         price_df_b = pd.DataFrame({
@@ -985,7 +1092,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'date_stamp': pd.date_range('2020-01-04', periods=3, freq='D'),
             'price': [103.0, 104.0, 105.0]
         })
-        tsp_b = TimeSeriesProcessor(price_df_b, dividends_df=None, splits_df=None)
+        tsp_b = self.make_tsp(price_df_b, dividends_df=None, splits_df=None)
 
         # Concatenate
         tsp_combined = TimeSeriesProcessor.concat([tsp_a, tsp_b])
@@ -995,7 +1102,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
         self.assertEqual(tsp_combined._prices_df['asset'].nunique(), 1)
 
         # Verify all dates are present
-        test_a_data = tsp_combined._prices_df[tsp_combined._prices_df['asset'] == 'TEST:A']
+        test_a_data = tsp_combined._prices_df[tsp_combined._prices_df['asset'] == self.assets['TEST:A']]
         self.assertEqual(len(test_a_data), 6)
 
     def test_concat_invalid_type(self):
@@ -1005,7 +1112,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'date_stamp': pd.date_range('2020-01-01', periods=3, freq='D'),
             'price': [100.0, 101.0, 102.0]
         })
-        tsp = TimeSeriesProcessor(price_df, dividends_df=None, splits_df=None)
+        tsp = self.make_tsp(price_df, dividends_df=None, splits_df=None)
 
         # Try to concatenate with non-TimeSeriesProcessor
         with self.assertRaises(TypeError) as context:
@@ -1031,7 +1138,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'numerator': [2.0],
             'denominator': [1.0]
         })
-        tsp_a = TimeSeriesProcessor(price_df_a, dividends_df=dividend_df_a, splits_df=split_df_a)
+        tsp_a = self.make_tsp(price_df_a, dividends_df=dividend_df_a, splits_df=split_df_a)
 
         price_df_b = pd.DataFrame({
             'asset': ['TEST:B'] * 4,
@@ -1043,7 +1150,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             'date_stamp': [pd.Timestamp('2020-01-04')],
             'unadjusted_value': [2.0]
         })
-        tsp_b = TimeSeriesProcessor(price_df_b, dividends_df=dividend_df_b, splits_df=None)
+        tsp_b = self.make_tsp(price_df_b, dividends_df=dividend_df_b, splits_df=None)
 
         # Concatenate
         tsp_combined = TimeSeriesProcessor.concat([tsp_a, tsp_b])
@@ -1072,7 +1179,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
                 'date_stamp': pd.date_range('2020-01-01', periods=3, freq='D'),
                 'price': [(i+1)*100.0, (i+1)*101.0, (i+1)*102.0]
             })
-            processors.append(TimeSeriesProcessor(price_df, dividends_df=None, splits_df=None))
+            processors.append(self.make_tsp(price_df, dividends_df=None, splits_df=None))
 
         # Concatenate all three
         tsp_combined = TimeSeriesProcessor.concat(processors)
@@ -1081,4 +1188,4 @@ class TestTimeSeriesProcessor(unittest.TestCase):
         self.assertEqual(len(tsp_combined._prices_df), 9)
         self.assertEqual(tsp_combined._prices_df['asset'].nunique(), 3)
         for code in ['TEST:A', 'TEST:B', 'TEST:C']:
-            self.assertIn(code, tsp_combined._prices_df['asset'].values)
+            self.assertIn(self.assets[code], tsp_combined._prices_df['asset'].values)

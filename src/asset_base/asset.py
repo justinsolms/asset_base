@@ -640,7 +640,7 @@ class Asset(AssetBase):
             them in the keep list. Default is "identity_code". See the
             ``asset.get_asset_dict`` method for more details on available
             identifiers.
-        keep_list : list of asset_base.asset.AssetBase, optional
+        keep_list : list of str, optional
             A list of asset identifiers corresponding to the attribute specified
             by ``keep_list_identifier``. Please see the asset.Asset and polymorphic
             child classes for valid identifiers to use with each class. The
@@ -961,7 +961,10 @@ class Cash(Asset):
 
         return data_frame
 
-    def get_time_series_processor(self, date_index, price_item='price') -> TimeSeriesProcessor:
+    def get_time_series_processor(
+        self, date_index, price_item='price', keep_list_identifier="identity_code",
+        keep_list=None, reporting=False
+    ) -> TimeSeriesProcessor:
         """Return a TimeSeriesProcessor for this asset.
 
         Parameters
@@ -977,6 +980,12 @@ class Cash(Asset):
             value is required to be 'price' as the EOD time-series for this
             class only has a 'price' item (See to_dict() method of the
             ``time_series.EODBase`` class and its polymorphs).
+        keep_list_identifier : str, optional
+            Asset identifier attribute used by ``keep_list``.
+        keep_list : list of str, optional
+            Asset identifiers to retain during processing.
+        reporting : bool, optional
+            Skip processing steps that remove data.
 
         Returns
         -------
@@ -1008,7 +1017,12 @@ class Cash(Asset):
         columns_to_keep = ["asset", "date_stamp", price_item]
         prices_df = prices_df[columns_to_keep]
 
-        tsp = TimeSeriesProcessor(session=session, prices_df=prices_df)
+        tsp = TimeSeriesProcessor(
+            session=session, prices_df=prices_df,
+            keep_list_identifier=keep_list_identifier,
+            keep_list=keep_list if keep_list is not None else [],
+            reporting=reporting,
+        )
 
         return tsp
 

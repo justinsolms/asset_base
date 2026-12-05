@@ -10,8 +10,6 @@ import pandas as pd
 
 from sqlalchemy.orm import Session
 
-from .asset import Asset, get_asset_dict
-
 # Get module-named logger.
 import logging
 
@@ -42,7 +40,7 @@ class TimeSeriesProcessor():
         List of asset identifiers (in the `asset` column values) to retain
         regardless of any criteria that would otherwise cause them to be
         dropped. These should correspond to the identifier specified by
-        ``keep_list_identifier``. Default is `None`.
+        ``keep_list_identifier``. Defaults to an empty list.
     keep_list_identifier : str, optional
         The attribute to use for interpreting the values in ``keep_list``.
         Default is ``identity_code``. See the ``asset.get_asset_dict`` method
@@ -132,15 +130,7 @@ class TimeSeriesProcessor():
         if not all(isinstance(item, str) for item in keep_list):
             raise TypeError("All items in keep_list must be strings")
         
-        # Get the list of asset.Asset instances from the keep_list
-        keep_list_assets: list[Asset] = []
-        for identifier in keep_list:
-            asset_instance = self._get_asset_by_identifier(identifier)
-            if asset_instance is not None:
-                keep_list_assets.append(asset_instance)
-                
-        keep_asset_dict = get_asset_dict(session, by=keep_list_identifier, identifier_list=keep_list)
-        self._keep_list: list[Asset] = list(keep_asset_dict.values())
+        self.set_keep_list(keep_list)
         
         # Type check and reporting flag
         if not isinstance(reporting, bool):
@@ -186,14 +176,14 @@ class TimeSeriesProcessor():
             dataframe_name: str,
             numeric_columns: tuple[str, ...],
         ) -> None:
-            if not dataframe["asset"].map(lambda value: isinstance(value, Asset)).all():
+            from .asset import Asset
+
+            if not all(isinstance(value, Asset) for value in dataframe["asset"]):
                 raise TypeError(
                     f"Every value in {dataframe_name}.asset must be an "
                     "asset.Asset instance or a polymorphic subclass"
                 )
-            if not dataframe["date_stamp"].map(
-                lambda value: isinstance(value, pd.Timestamp)
-            ).all():
+            if not all(isinstance(value, pd.Timestamp) for value in dataframe["date_stamp"]):
                 raise TypeError(
                     f"Every value in {dataframe_name}.date_stamp must be a pd.Timestamp"
                 )
@@ -212,19 +202,27 @@ class TimeSeriesProcessor():
         self._dividends_df: pd.DataFrame | None = (dividends_df.copy() if dividends_df is not None else None)
         self._splits_df: pd.DataFrame | None = (splits_df.copy() if splits_df is not None else None)
 
-    def set_keep_list(self, keep_list: list | None) -> None:
+    def set_keep_list(self, keep_list: list[str] | None) -> None:
         """Set asset identifiers to retain regardless of later drop criteria.
 
         Parameters
         ----------
         keep_list : list, optional
-            List of asset identifiers (matching the ``asset`` column values)
-            to retain regardless of any criteria that would otherwise cause
-            them to be dropped.
+            Identifiers using the configured ``keep_list_identifier``. Matching
+            assets are retained regardless of later drop criteria.
         """
         if keep_list is not None and not isinstance(keep_list, list):
             raise TypeError("keep_list must be a list or None")
-        self._keep_list = keep_list.copy() if keep_list is not None else []
+        if keep_list is not None and not all(isinstance(item, str) for item in keep_list):
+            raise TypeError("All items in keep_list must be strings")
+        if not keep_list:
+            self._keep_list = []
+            return
+
+        from .asset import get_asset_dict
+
+        assets = get_asset_dict(self.session, by=self._keep_list_identifier, identifier_list=keep_list)
+        self._keep_list = [assets[identifier] for identifier in keep_list if identifier in assets]
 
     def process(self) -> None:
         """Execute all processing steps in order.
@@ -233,8 +231,8 @@ class TimeSeriesProcessor():
         1. Validate prices
         2. Validate sampling frequency
         3. Normalize and order dates
-        4. Drop NaN prices per security
-        5. Check sample size adequacy potentially for correlation estimation
+        4. Drop NaN prices per security (unless reporting)
+        5. Check sample size adequacy (unless reporting)
         6. Apply corporate actions (splits and dividends) to compute total returns
         7. Add total return index
         8. Add adjusted price columns for first and last price anchors
@@ -755,23 +753,25 @@ class TimeSeriesProcessor():
         -------
         TimeSeriesProcessor
             A new TimeSeriesProcessor instance containing the concatenated data
-            and unique keep-list identifiers in their first-seen order.
+            and unique kept assets in their first-seen order.
 
         Raises
         ------
         TypeError
             If any item in tsp_list is not a TimeSeriesProcessor instance.
         ValueError
-            If tsp_list is empty or reporting values differ.
+            If tsp_list is empty or sessions, identifiers or reporting values differ.
         """
-        # FIXME: Concatenation must concatenate keep list attributes
-        # FIXME: Concatenation must concatenate reporting attributes
         if not all(isinstance(tsp, TimeSeriesProcessor) for tsp in tsp_list):
             raise TypeError("All items in tsp_list must be TimeSeriesProcessor instances")
 
         # The tsp_list may not be empty
         if not tsp_list:
             raise ValueError("tsp_list cannot be empty")
+
+        session = tsp_list[0].session
+        if any(tsp.session is not session for tsp in tsp_list):
+            raise ValueError("All TimeSeriesProcessor instances must use the same session.")
 
         # Ensure all TimeSeriesProcessor instances have the same keep_list_identifier
         combined_keep_list_identifier = tsp_list[0]._keep_list_identifier
@@ -800,24 +800,23 @@ class TimeSeriesProcessor():
         combined_dividends = None
         if any(tsp._dividends_df is not None for tsp in tsp_list):
             dividend_dfs = [
-                tsp._dividends_df for tsp in tsp_list if tsp._dividends_df
-                is not None and not tsp._dividends_df.empty
+                tsp._dividends_df for tsp in tsp_list if tsp._dividends_df is not None
             ]
             combined_dividends = pd.concat(dividend_dfs, ignore_index=True)
 
         combined_splits = None
         if any(tsp._splits_df is not None for tsp in tsp_list):
             split_dfs = [
-                tsp._splits_df for tsp in tsp_list if tsp._splits_df
-                is not None and not tsp._splits_df.empty
+                tsp._splits_df for tsp in tsp_list if tsp._splits_df is not None
             ]
             combined_splits = pd.concat(split_dfs, ignore_index=True)
 
         return TimeSeriesProcessor(
+            session=session,
             prices_df=combined_prices,
             dividends_df=combined_dividends,
             splits_df=combined_splits,
             keep_list_identifier=combined_keep_list_identifier,
-            keep_list=combined_keep_list,
+            keep_list=[getattr(asset, combined_keep_list_identifier) for asset in combined_keep_list],
             reporting=combined_reporting_bool
         )

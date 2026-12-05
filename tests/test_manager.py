@@ -154,7 +154,10 @@ class TestManager(unittest.TestCase):
             exchange_mics = ['XNYS']
         self._configure_static_mock(self.mock_static, currency_tickers, domicile_codes, exchange_mics)
 
-    def _create_listed_equity(self, num_eod=3, add_dividend=True, add_split=True):
+    def _create_listed_equity(
+        self, num_eod=3, add_dividend=True, add_split=True,
+        ticker="TEST", isin="US0378331005"
+    ):
         """Create a basic USD ListedEquity with optional EOD/dividend/split data."""
         from asset_base.entity import Currency, Domicile, Issuer, Exchange
         import datetime
@@ -165,11 +168,11 @@ class TestManager(unittest.TestCase):
         exchange = Exchange.factory(self.session, 'XNYS')
 
         listed = ListedEquity(
-            name="Test Stock",
+            name=f"Test Stock {ticker}",
             issuer=issuer,
-            isin="US0378331005",
+            isin=isin,
             exchange=exchange,
-            ticker="TEST",
+            ticker=ticker,
             status="listed"
         )
         self.session.add(listed)
@@ -380,6 +383,49 @@ class TestManager(unittest.TestCase):
         self.assertTrue(
             any(isinstance(asset, Cash) and asset.identity_code == 'USD' for asset in asset_objects)
         )
+
+    def test_get_time_series_processor_keep_by_isin(self):
+        self.manager.set_up(reuse=False, update=False)
+        long = self._create_listed_equity(num_eod=25, add_dividend=False, add_split=False)
+        short = self._create_listed_equity(
+            num_eod=5, add_dividend=False, add_split=False,
+            ticker="SHORT", isin="US5949181045"
+        )
+        without_keep = self.manager.get_time_series_processor([long, short])
+        without_keep.process()
+        self.assertEqual(set(without_keep._prices_df['asset']), {long})
+
+        kept = self.manager.get_time_series_processor(
+            [long, short], price_item='open',
+            keep_list_identifier='isin', keep_list=[short.isin]
+        )
+        self.assertEqual(kept._keep_list, [short])
+        kept.process()
+        self.assertEqual(set(kept._prices_df['asset']), {long, short})
+        self.assertEqual(len(kept._prices_df[kept._prices_df['asset'] == short]), 5)
+        self.assertEqual(kept._prices_df[kept._prices_df['asset'] == short]['price'].iloc[0], 100.0)
+
+    def test_get_time_series_processor_reporting_with_cash_and_isin(self):
+        self.manager.set_up(reuse=False, update=False)
+        listed = self._create_listed_equity(num_eod=5, add_dividend=False, add_split=False)
+        tsp = self.manager.get_time_series_processor(
+            [listed], cash_currency_ticker='USD', reporting=True,
+            keep_list_identifier='isin', keep_list=[listed.isin]
+        )
+        self.assertTrue(tsp.reporting)
+        self.assertEqual(tsp._keep_list_identifier, 'isin')
+        self.assertEqual(tsp._keep_list, [listed])
+        tsp._prices_df.loc[
+            (tsp._prices_df['asset'] == listed) & (tsp._prices_df['date_stamp'] == pd.Timestamp('2024-01-03')),
+            'price'
+        ] = float('nan')
+        tsp.process()
+        result = tsp.get_pivoted_price_info_dataframes_dict()['price']
+        self.assertEqual(len(result), 5)
+        self.assertEqual(len(result.columns), 2)
+        self.assertIn(listed, result.columns)
+        self.assertTrue(pd.isna(result.loc[pd.Timestamp('2024-01-03'), listed]))
+        self.assertTrue(any(isinstance(asset, Cash) for asset in result.columns))
 
     def test_get_asset_dict_with_unknown_identity_code_raises(self):
         """Unknown identity_code list yields TimeSeriesNoData."""
