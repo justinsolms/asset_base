@@ -125,8 +125,8 @@ def get_asset_dict(session: Session, by: str, identifier_list):
     """Get a dict of assets based on a list of identity codes.
 
     This is the main lookup path from persisted semantic identifiers to live
-    ``Asset`` instances. It intentionally uses ``identity_code`` rather than
-    the current time-series ``identity`` payload.
+    ``Asset`` instances. It intentionally uses ``identity_code`` rather than the
+    current time-series ``identity`` payload.
 
     Parameters
     ----------
@@ -140,19 +140,19 @@ def get_asset_dict(session: Session, by: str, identifier_list):
         'isin':
             The International Securities Identification Number (ISIN) for the
             asset. Specific to listed securities.
+        
     identifier_list : list of str
-        A list of asset identifiers corresponding to the attribute specified
-        by ``by``. Please see the asset.Asset and polymorphic child classes
-        for valid identifiers to use with each class. The 'identity_code'
-        attribute is generally preferred as it is common across all asset
-        types.
+        A list of asset identifiers corresponding to the attribute specified by
+        ``by``. Please see the asset.Asset and polymorphic child classes for
+        valid identifiers to use with each class. The 'identity_code' attribute
+        is generally preferred as it is common across all asset types.
 
     Returns
     -------
     dict
-        Mapping of the requested identifier strings to ``Asset`` (or
-        polymorphic child) instances found in the current session. Unknown
-        or malformed identifiers are skipped with a warning.
+        Mapping of the requested identifier strings to ``Asset`` (or polymorphic
+        child) instances found in the current session. Unknown or malformed
+        identifiers are skipped with a warning.
         
     Raises
     ------
@@ -466,8 +466,9 @@ class Asset(AssetBase):
     # NOTE: This (or child) is were we would add asset book relationships
 
     # Major asset class. This is a generic class so the asset class is
-    # indeterminate.
-    _asset_class = None
+    # indeterminate. Will be used in child classes to specify the major asset
+    # class such as a 'bond', 'equity', 'property', etc.
+    _asset_class = ""
 
     def __init__(self, name, currency, quote_units="units", **kwargs):
         """Instance initialization."""
@@ -492,7 +493,7 @@ class Asset(AssetBase):
         else:
             return self.owner.domicile
 
-    def get_asset_class(self):
+    def get_asset_class(self) -> str:
         """Return the major asset class in lower-case.
 
         Typical major asset classes are:
@@ -516,9 +517,9 @@ class Asset(AssetBase):
         Returns
         -------
         str
-        A string of one of the above major asset classes in lower-case. May be
-        ``None`` for abstract super-classes such as
-        ``.Asset``
+            A string of one of the above major asset classes in lower-case. For
+            asset classes with no specific classification, an empty string is
+            returned.
         """
 
         return self._asset_class
@@ -3018,8 +3019,8 @@ class ExchangeTradeFund(ListedEquity):
     commodities, or bonds, and trades close to its net asset value over the
     course of the trading day. Most ETFs track an index, such as a stock index
     or bond index. ETFs may be attractive as investments because of their low
-    costs, tax efficiency, and stock-like features. By 2013, ETFs were the
-    most popular type of exchange-traded product.
+    costs, tax efficiency, and stock-like features. By 2013, ETFs were the most
+    popular type of exchange-traded product.
 
     An ETF combines the valuation feature of a mutual fund or unit investment
     trust, which can be bought or sold at the end of each trading day for its
@@ -3069,7 +3070,9 @@ class ExchangeTradeFund(ListedEquity):
         The major asset class. May be one of 'money', 'bond', 'property',
         'equity', 'commodity'.
     locality : str
-        May take on the values 'domestic' or 'foreign'.
+        ISO 3166-1 Alpha-2 two letter country code of the locality of the
+        underlying securities. The asset's domestic or foreign status shall be
+        determined relative to this.
 
     Note
     ----
@@ -3103,13 +3106,15 @@ class ExchangeTradeFund(ListedEquity):
     def __init__(self, name, issuer, isin, exchange, ticker, status, **kwargs):
         """Instance initialization."""
 
-        # Optional parameters.
-        if "index" in kwargs:
-            self.index = kwargs.pop("index")
+        # FIXME: These should be mandatory parameters for the ETF.
         if "asset_class" in kwargs:
             self._asset_class = kwargs.pop("asset_class")
         if "locality" in kwargs:
             self._locality = kwargs.pop("locality")
+            
+        # Optional parameters.
+        if "index" in kwargs:
+            self.index = kwargs.pop("index")
         if "ter" in kwargs:
             self.ter = kwargs.pop("ter")
             if self.ter == "":

@@ -558,7 +558,9 @@ class ManagerBase(object):
     # dataframe of mixed currency time series.
 
     def get_time_series_processor(
-        self, asset_list:Sequence[Asset], cash_currency_ticker:str|None=None,
+        self, 
+        asset_list:Sequence[Asset], 
+        cash_currency_ticker:str|None=None,
         price_item:str="close", 
         keep_list_identifier: str = "identity_code",
         keep_list: list[str]=[], 

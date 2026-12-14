@@ -10,6 +10,7 @@ import pandas as pd
 
 from sqlalchemy.orm import Session
 
+
 # Get module-named logger.
 import logging
 
@@ -36,15 +37,15 @@ class TimeSeriesProcessor():
         Share split data with column types: `asset`: asset.Asset (or one of it's
         polymorphs), `date_stamp`: pd.Timestamp, `numerator`: numeric,
         `denominator`: numeric. Default is `None`.
+    keep_list_identifier : str, optional
+        The attribute to use for interpreting the values in ``keep_list``.
+        Default is ``identity_code``. See the ``asset.get_asset_dict`` method
+        for valid identifier attributes.
     keep_list : list[str], optional
         List of asset identifiers (in the `asset` column values) to retain
         regardless of any criteria that would otherwise cause them to be
         dropped. These should correspond to the identifier specified by
         ``keep_list_identifier``. Defaults to an empty list.
-    keep_list_identifier : str, optional
-        The attribute to use for interpreting the values in ``keep_list``.
-        Default is ``identity_code``. See the ``asset.get_asset_dict`` method
-        for valid identifier attributes.
     reporting : bool, optional
         Flag to enable or disable processing steps that drop time-series data
         based on various criteria. When reporting we want all the data without
@@ -129,8 +130,10 @@ class TimeSeriesProcessor():
             raise TypeError("keep_list must be a list")
         if not all(isinstance(item, str) for item in keep_list):
             raise TypeError("All items in keep_list must be strings")
-        
-        from .asset import get_asset_dict
+
+        # Convert the keep_list of asset identifiers into a list of Asset (or
+        # polymorphic) objects using the provided keep_list_identifier
+        from asset_base.asset import get_asset_dict  # Import here to avoid a circular import
         self._keep_list = (
             list(get_asset_dict(self.session, self._keep_list_identifier, keep_list).values())
             if keep_list else []
