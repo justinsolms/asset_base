@@ -4,6 +4,7 @@
 from io import StringIO
 import io
 import unittest
+from unittest.mock import patch
 import datetime
 import pandas as pd
 import test
@@ -1281,7 +1282,6 @@ class TestListedEquityGetTimeSeriesProcessor(TestBase):
             exchange=self.exchange,
             ticker=self.ticker_symbol,
             status=self.status,
-            distributions=True,
         )
         self.session.add(self.listed_equity)
         self.session.commit()
@@ -1305,6 +1305,7 @@ class TestListedEquityGetTimeSeriesProcessor(TestBase):
         # Add some dividend data
         from asset_base.time_series import Dividend
         div = Dividend(
+            paid_out=True,
             base_obj=self.listed_equity,
             date_stamp=datetime.date(2024, 1, 3),
             currency="USD",
@@ -1603,6 +1604,61 @@ class TestListedEquityUpdateMethods(TestBase):
         cls.ticker_symbol = "AAPL"
         cls.status = "listed"
         cls.listed_name = "Apple Inc"
+
+    def setUp(self):
+        super().setUp()
+        policy_patch = patch.object(
+            ListedEquity.FINANCIAL_METADATA_CLASS_INSTANCE,
+            "get_dividend_payouts",
+            side_effect=lambda observations: [True for _ in observations],
+        )
+        policy_patch.start()
+        self.addCleanup(policy_patch.stop)
+
+    def test_payout_policy_applies_to_new_dividends_but_not_existing_ones(self):
+        equity = ListedEquity(
+            self.listed_name, self.issuer, self.isin, self.exchange,
+            self.ticker_symbol, self.status
+        )
+        self.session.add(equity)
+        self.session.flush()
+        for date in pd.date_range("2025-01-07", periods=4):
+            self.session.add(ListedEOD(
+                base_obj=equity, date_stamp=date.date(),
+                open=100.0, close=100.0, high=100.0, low=100.0,
+                adjusted_close=100.0, volume=1000,
+            ))
+        frame = pd.DataFrame({
+            "isin": [self.isin, self.isin],
+            "date_stamp": pd.to_datetime(["2025-01-08", "2025-01-09"]),
+            "currency": ["USD", "USD"],
+            "declaration_date": pd.to_datetime(["2025-01-01", "2025-01-01"]),
+            "payment_date": pd.to_datetime(["2025-01-20", "2025-01-20"]),
+            "period": ["Quarterly", "Quarterly"],
+            "record_date": pd.to_datetime(["2025-01-10", "2025-01-10"]),
+            "unadjusted_value": [2.0, 2.0],
+            "adjusted_value": [2.0, 2.0],
+        })
+        source = MetaData()
+        baseline = pd.DataFrame({"isin": [self.isin], "distributions": [False]})
+        events = [{"isin": self.isin, "effective_date": datetime.date(2025, 1, 9), "paid_out": True}]
+        with patch.object(ListedEquity, "DIVIDEND_GET_METHOD", return_value=frame), \
+                patch.object(ListedEquity, "SPLIT_GET_METHOD", return_value=pd.DataFrame()), \
+                patch.object(ListedEquity, "FINANCIAL_METADATA_CLASS_INSTANCE", source), \
+                patch.object(source, "get_etfs_meta", return_value=baseline), \
+                patch.object(source, "get_divedent_events", return_value=events) as event_loader:
+            ListedEquity.update_corporate_time_series(self.session, [equity])
+            self.session.flush()
+            self.assertEqual(equity.get_dividend_series()["paid_out"].tolist(), [False, True])
+            event_loader.return_value = []
+            ListedEquity.update_corporate_time_series(self.session, [equity])
+            self.session.flush()
+            self.assertEqual(equity.get_dividend_series()["paid_out"].tolist(), [False, True])
+            event_loader.assert_called_once()
+            self.session.commit()
+            processor = equity.get_time_series_processor()
+            processor._apply_corporate_actions()
+            self.assertEqual(processor._prices_df["dividend"].tolist(), [0.0, 0.0, 2.0, 0.0])
 
     def test_update_corporate_time_series_creates_dividend_and_split_data(self):
         """Test update_corporate_time_series creates Dividend and Split records."""
@@ -1949,7 +2005,12 @@ class TestExchangeTradeFundUpdateMethods(TestBase):
             ExchangeTradeFund.SPLIT_GET_METHOD = lambda asset_list: pd.DataFrame()
 
             # Run update_all (inherited from ListedEquity)
-            ExchangeTradeFund.update_all(self.session)
+            with patch.object(
+                ExchangeTradeFund.FINANCIAL_METADATA_CLASS_INSTANCE,
+                "get_dividend_payouts",
+                side_effect=lambda observations: [True for _ in observations],
+            ):
+                ExchangeTradeFund.update_all(self.session)
             self.session.commit()
 
             # Verify EOD data was created

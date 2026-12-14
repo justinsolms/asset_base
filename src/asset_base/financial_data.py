@@ -18,6 +18,7 @@ dictionaries for ease of maintenance.
 
 """
 import datetime
+import json
 from re import split
 
 import pandas as pd
@@ -441,6 +442,70 @@ class MetaData(_Feed):
     def __init__(self):
         """Instance initialization."""
         super().__init__()
+
+    def get_dividend_events(self):
+        """Return validated payout policy changes, ordered by effective date."""
+        with open(self._path("dividend_events.json"), encoding="utf-8") as file:
+            events = json.load(file)
+        if not isinstance(events, list):
+            raise ValueError("Dividend events must be a list.")
+        result = []
+        seen = set()
+        for event in events:
+            if not isinstance(event, dict) or set(event) != {"isin", "effective_date", "paid_out"}:
+                raise ValueError(f"Invalid dividend event: {event!r}")
+            isin, effective_date, paid_out = (
+                event["isin"], event["effective_date"], event["paid_out"]
+            )
+            if not isinstance(isin, str) or not isin.strip() or type(paid_out) is not bool:
+                raise ValueError(f"Invalid dividend event: {event!r}")
+            if not isinstance(effective_date, str):
+                raise ValueError(f"Invalid dividend event date: {effective_date!r}")
+            try:
+                parsed_date = datetime.date.fromisoformat(effective_date)
+            except ValueError as exc:
+                raise ValueError(f"Invalid dividend event date: {effective_date!r}") from exc
+            if parsed_date.isoformat() != effective_date:
+                raise ValueError(f"Invalid dividend event date: {effective_date!r}")
+            key = (isin, parsed_date)
+            if key in seen:
+                raise ValueError(f"Duplicate dividend event for {isin} on {parsed_date}.")
+            seen.add(key)
+            result.append({"isin": isin, "effective_date": parsed_date, "paid_out": paid_out})
+        return sorted(result, key=lambda event: event["effective_date"])
+
+    def get_dividend_payouts(self, observations):
+        """Resolve ``(isin, date)`` pairs against ETF baselines and events."""
+        observations = list(observations)
+        if not observations:
+            return []
+        metadata = self.get_etfs_meta()
+        baselines = {}
+        for row in metadata.itertuples(index=False):
+            if not isinstance(row.distributions, bool):
+                raise ValueError(f"Invalid distributions baseline for {row.isin}: {row.distributions!r}")
+            baselines[row.isin] = row.distributions
+        events_by_isin = {}
+        for event in self.get_dividend_events():
+            events_by_isin.setdefault(event["isin"], []).append(event)
+
+        payouts = []
+        for isin, date_stamp in observations:
+            if pd.isna(date_stamp):
+                raise ValueError(f"Invalid dividend date for {isin}: {date_stamp!r}")
+            if isinstance(date_stamp, datetime.datetime):
+                date_stamp = date_stamp.date()
+            if not isinstance(date_stamp, datetime.date):
+                raise ValueError(f"Invalid dividend date for {isin}: {date_stamp!r}")
+            paid_out = baselines.get(isin)
+            for event in events_by_isin.get(isin, []):
+                if event["effective_date"] > date_stamp:
+                    break
+                paid_out = event["paid_out"]
+            if paid_out is None:
+                raise ValueError(f"No dividend payout policy for {isin} on {date_stamp}.")
+            payouts.append(paid_out)
+        return payouts
 
     def get_etfs_meta(self, **kwargs):
         """Fetch JSE securities mata-data from a local file.

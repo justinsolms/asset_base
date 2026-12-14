@@ -23,7 +23,7 @@ from flask import session
 import numpy as np
 import pandas as pd
 
-from sqlalchemy import Float, Integer, String, Date
+from sqlalchemy import Boolean, Float, Integer, String, Date
 from sqlalchemy import MetaData, Column, ForeignKey
 from sqlalchemy import UniqueConstraint
 
@@ -861,6 +861,8 @@ class Dividend(TimeSeriesBase):
         currency.
     adjusted_value : float
         The adjusted value of the dividend in indicated currency.
+    paid_out : bool
+        Whether the distribution is paid in cash rather than reinvested.
 
     """
 
@@ -894,6 +896,9 @@ class Dividend(TimeSeriesBase):
     adjusted_value = Column(Float, nullable=True)
     """float: The split-adjusted value of the dividend. """
 
+    paid_out = Column(Boolean, nullable=False)
+    """bool: Whether the distribution is paid in cash."""
+
     _date_column_names = [
         "date_stamp",
         "declaration_date",
@@ -913,8 +918,11 @@ class Dividend(TimeSeriesBase):
         record_date,
         unadjusted_value,
         adjusted_value,
+        paid_out,
     ):
         """Instance initialization."""
+        if not isinstance(paid_out, (bool, np.bool_)):
+            raise TypeError("`paid_out` must be a boolean.")
         super().__init__(base_obj, date_stamp)
         self.currency = currency
         self.declaration_date = declaration_date
@@ -923,6 +931,7 @@ class Dividend(TimeSeriesBase):
         self.record_date = record_date
         self.unadjusted_value = unadjusted_value
         self.adjusted_value = adjusted_value
+        self.paid_out = bool(paid_out)
 
     def __str__(self):
         """Return the informal string output."""
@@ -935,7 +944,7 @@ class Dividend(TimeSeriesBase):
             f"currency={self.currency!r}, declaration_date={self.declaration_date!r}, "
             f"payment_date={self.payment_date!r}, period={self.period!r}, "
             f"record_date={self.record_date!r}, unadjusted_value={self.unadjusted_value}, "
-            f"adjusted_value={self.adjusted_value})"
+            f"adjusted_value={self.adjusted_value}, paid_out={self.paid_out!r})"
         )
 
     @classmethod
@@ -957,6 +966,7 @@ class Dividend(TimeSeriesBase):
             record_date : str (yyyy-mm-dd)
             unadjusted_value : float (in currency units)
             adjusted_value : float (in currency units)
+            paid_out : bool
         """
         # Use __dict__ to access already-loaded column values directly,
         # avoiding repeated SQLAlchemy lazy-load operations
@@ -969,6 +979,7 @@ class Dividend(TimeSeriesBase):
         record_date = obj_dict['record_date'] if 'record_date' in obj_dict else self.record_date
         unadjusted_value = obj_dict['unadjusted_value'] if 'unadjusted_value' in obj_dict else self.unadjusted_value
         adjusted_value = obj_dict['adjusted_value'] if 'adjusted_value' in obj_dict else self.adjusted_value
+        paid_out = obj_dict['paid_out'] if 'paid_out' in obj_dict else self.paid_out
 
         if self._base_obj.quote_units == "cents":
             return {
@@ -980,6 +991,7 @@ class Dividend(TimeSeriesBase):
                 "record_date": record_date,
                 "unadjusted_value": unadjusted_value / 100.0,
                 "adjusted_value": adjusted_value / 100.0,
+                "paid_out": paid_out,
             }
         else:
             return {
@@ -991,6 +1003,7 @@ class Dividend(TimeSeriesBase):
                 "record_date": record_date,
                 "unadjusted_value": unadjusted_value,
                 "adjusted_value": adjusted_value,
+                "paid_out": paid_out,
             }
 
 

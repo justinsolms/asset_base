@@ -307,6 +307,8 @@ class AssetBase(Common):
                 f"{cls.__name__}.METADATA_GET_METHOD must be overridden"
             )
         data_frame = metadata_get_method()
+        # Distribution policy is reference data, not a Share attribute.
+        data_frame = data_frame.drop(columns=["distributions"], errors="ignore")
         
         # Bulk add/update metadata uses the class factory method
         cls.from_data_frame(session, data_frame)
@@ -1452,8 +1454,6 @@ class Share(Asset):
         cents.
     shares_in_issue : int, optional
         Number of shares in issue.
-    distributions : bool, optional
-        Does the share pay distributions or not. Default is `False`.
     owner : .entity.Entity, optional
         Share owner entity.
 
@@ -1485,10 +1485,6 @@ class Share(Asset):
     # Number of share units issued byu the Issuer
     shares_in_issue = Column(Integer, nullable=True)
 
-    # True of a share pays distributions such as dividends or interest, else
-    # False. Default is False.
-    distributions = Column(Boolean, nullable=False, default=False)  # pyright: ignore[reportAssignmentType]
-
     def __init__(self, name, issuer, currency, **kwargs):
         """Instance initialization."""
         # If the currency is not provided then the currency is the issuer's
@@ -1501,16 +1497,6 @@ class Share(Asset):
         # Number of shares issued by the Issuer
         if "shares_in_issue" in kwargs:
             self.shares_in_issue = kwargs.pop("shares_in_issue")
-
-        # Does the share pay distributions or not
-        if "distributions" in kwargs:
-            if not isinstance(kwargs["distributions"], bool):
-                raise TypeError("`distributions` must be a boolean.")
-            self.distributions: bool = kwargs.pop("distributions")
-        else:
-            # Not sure why the default isn't being set to False as specified in
-            # the column attribute definition, so we do it here anyway
-            self.distributions: bool = False
 
         super().__init__(name, currency, **kwargs)
 
@@ -1605,8 +1591,6 @@ class Listed(Share):
         cents.
     shares_in_issue : int, optional
         Number of shares in issue.
-    distributions : bool, optional
-        Does the share pay distributions or not. Default is `False`.
     owner : .entity.Entity, optional
         Share owner entity.
 
@@ -2377,6 +2361,34 @@ class ListedEquity(Listed):
         # Bulk add/update Dividend time-series data uses the time-series class
         # factory method.
         dividend_data_frame = cls.DIVIDEND_GET_METHOD(asset_list)
+        if not dividend_data_frame.empty:
+            dividend_data_frame = dividend_data_frame.copy()
+            observations = [
+                (row.isin, pd.Timestamp(row.date_stamp).date())
+                for row in dividend_data_frame.itertuples(index=False)
+            ]
+            if any(pd.isna(date) for _, date in observations):
+                raise ValueError("Dividend data contains a missing date_stamp.")
+            isin_by_id = {asset._id: asset.isin for asset in asset_list}
+            unknown_isins = {isin for isin, _ in observations} - set(isin_by_id.values())
+            if unknown_isins:
+                raise ValueError(f"Dividend data contains unknown assets: {sorted(unknown_isins)}")
+            existing = session.query(cls.DIVIDEND_TIME_SERIES_CLASS).filter(
+                cls.DIVIDEND_TIME_SERIES_CLASS._asset_id.in_(isin_by_id),
+                cls.DIVIDEND_TIME_SERIES_CLASS.date_stamp >= min(date for _, date in observations),
+                cls.DIVIDEND_TIME_SERIES_CLASS.date_stamp <= max(date for _, date in observations),
+            ).all()
+            existing_payouts = {
+                (isin_by_id[dividend._asset_id], dividend.date_stamp): dividend.paid_out
+                for dividend in existing
+            }
+            new_observations = [item for item in observations if item not in existing_payouts]
+            payouts = cls.FINANCIAL_METADATA_CLASS_INSTANCE.get_dividend_payouts(new_observations)
+            new_payouts = dict(zip(new_observations, payouts))
+            dividend_data_frame["paid_out"] = [
+                existing_payouts[item] if item in existing_payouts else new_payouts[item]
+                for item in observations
+            ]
         cls.DIVIDEND_TIME_SERIES_CLASS.from_data_frame(session, cls, dividend_data_frame)
 
         # Bulk add/update Split time-series data uses the time-series class
@@ -2470,10 +2482,6 @@ class ListedEquity(Listed):
             A dividend ``pandas.DataFrame`` with columns identical to the keys
             from the ``time_series.Dividend.to_dict()`` polymorph class method.
 
-        Raises
-        ------
-        DividendSeriesNoData
-            If no time series exists.
         """
         # Use direct SQL query for better performance than ORM
         from sqlalchemy import text
@@ -2488,7 +2496,8 @@ class ListedEquity(Listed):
             d.period,
             d.record_date,
             d.unadjusted_value,
-            d.adjusted_value
+            d.adjusted_value,
+            d.paid_out
         FROM time_series_base tsb
         INNER JOIN dividend d ON tsb._id = d._id
         WHERE tsb._asset_id = :asset_id
@@ -2496,33 +2505,9 @@ class ListedEquity(Listed):
         ORDER BY tsb.date_stamp ASC
         """)
 
-        series = pd.read_sql(query, session.bind, params={'asset_id': self._id})
+        series = pd.read_sql(query, session.connection(), params={'asset_id': self._id})
 
-        # If no dividend records exist
-        if len(series) == 0:
-            # If distributions are expected then raise an explicit exception
-            # so that callers can decide how to handle missing data.
-            if self.distributions:
-                raise DividendSeriesNoData(
-                    f"Expected dividend data for {self.identity_code} as `distributions` attribute is True.")
-
-            # If distributions are not expected and no data is present then
-            # return an empty DataFrame with the minimal required columns so
-            # that downstream code can treat dividends as simply absent.
-            series = pd.DataFrame(columns=["date_stamp", "unadjusted_value"])
-            series["date_stamp"] = pd.to_datetime(series["date_stamp"])
-            series.set_index("date_stamp", inplace=True)
-            series.sort_index(inplace=True)
-            series.name = self
-            return series
-
-        # Warn if no distributions are expected but data is found. This is not
-        # an exception as the distributions attribute may be incorrectly set to
-        # False or there may be special distribution events.
-        if not self.distributions and len(series) > 0:
-            logger.warning(
-                f"Found dividend data for {self.identity_code} but `distributions` attribute "
-                "is False. Check if `distributions` is correctly set.")
+        series["paid_out"] = series["paid_out"].astype(bool)
 
         # Handle quote_units conversion for dividend values
         if self.quote_units == "cents":
@@ -2728,26 +2713,18 @@ class ListedEquity(Listed):
         columns_to_rename = {price_item: "price"}
         prices_df.rename(columns=columns_to_rename, inplace=True)
 
-        # If distributions are expected, attempt to get dividends. 
-        try:
-            dividends_df = self.get_dividend_series().reset_index()
-        except DividendSeriesNoData:
+        dividends_df = self.get_dividend_series().reset_index()
+        if dividends_df.empty:
             logger.warning(
-                f"No dividend data for {self.identity_code}. "
-                "Distributions were expected but Dividend series will be empty.")
+                "No dividend records for %s; total returns will not include distributions.",
+                self.identity_code,
+            )
             dividends_df = None
         else:
-            if not self.distributions:
-                logger.warning(
-                    f"Distributions are not expected for {self.identity_code}. "
-                    "Declared dividend series will be ignored.")
-                dividends_df = None
-            else:
-                dividends_df["asset"] = self
-                columns_to_keep = ["asset", "date_stamp", "unadjusted_value"]
-                dividends_df = dividends_df[columns_to_keep]
-                # Add dividend column as a copy of unadjusted_value
-                dividends_df["dividend"] = dividends_df["unadjusted_value"]
+            dividends_df["asset"] = self
+            columns_to_keep = ["asset", "date_stamp", "unadjusted_value", "paid_out"]
+            dividends_df = dividends_df[columns_to_keep].copy()
+            dividends_df["dividend"] = dividends_df["unadjusted_value"]
 
         # Get splits
         try:

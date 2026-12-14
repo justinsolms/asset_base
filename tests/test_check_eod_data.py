@@ -637,14 +637,34 @@ def test_get_distributions_dict_filters_and_formats_metadata(monkeypatch):
             return pd.DataFrame({
                 "mic": ["XJSE", "XJSE", "OTHER"],
                 "ticker": ["PAYS", "ACCUM", "OTHER"],
+                "isin": ["PAY", "ACC", "OTHER"],
                 "distributions": [True, False, True],
             })
+
+        def get_dividend_payouts(self, observations):
+            return [isin == "PAY" for isin, _ in observations]
 
     monkeypatch.setattr(check_eod_data, "MetaData", Metadata)
     distributions = get_distributions_dict()
     assert distributions == {"PAYS.JSE": True, "ACCUM.JSE": False}
     assert distributions["PAYS.JSE"] is True
     assert distributions["ACCUM.JSE"] is False
+
+
+def test_get_distributions_dict_applies_events(monkeypatch):
+    metadata = pd.DataFrame({
+        "mic": ["XJSE"],
+        "ticker": ["CHANGED"],
+        "isin": ["TEST"],
+        "distributions": [False],
+    })
+    monkeypatch.setattr(check_eod_data.MetaData, "get_etfs_meta", lambda self: metadata)
+    monkeypatch.setattr(check_eod_data.MetaData, "get_divedent_events", lambda self: [{
+        "isin": "TEST",
+        "effective_date": check_eod_data.datetime.date(2000, 1, 1),
+        "paid_out": True,
+    }])
+    assert get_distributions_dict() == {"CHANGED.JSE": True}
 
 
 def test_no_div_option_does_not_load_distribution_metadata(monkeypatch):

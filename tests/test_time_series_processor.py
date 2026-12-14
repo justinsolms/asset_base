@@ -67,6 +67,7 @@ class TestTimeSeriesProcessor(unittest.TestCase):
         dividend_df = dividend_df.rename(columns={'identity_code': 'asset'})
         dividend_df.rename(columns={'dividend': 'unadjusted_value'}, inplace=True)
         dividend_df['date_stamp'] = pd.to_datetime(dividend_df['date_stamp'])
+        dividend_df['paid_out'] = True
         cls.test_dividend_df = dividend_df
 
         # Split data fixture - 2 split events
@@ -114,6 +115,8 @@ class TestTimeSeriesProcessor(unittest.TestCase):
         super().tearDown()
 
     def make_tsp(self, prices_df, dividends_df=None, splits_df=None, **kwargs):
+        if dividends_df is not None and 'paid_out' not in dividends_df:
+            dividends_df = dividends_df.assign(paid_out=True)
         def asset_frame(frame):
             if frame is None or 'asset' not in frame:
                 return frame
@@ -444,6 +447,37 @@ class TestTimeSeriesProcessor(unittest.TestCase):
             expected_returns,
             decimal=6
         )
+
+    def test_only_cash_dividends_contribute_to_total_returns(self):
+        prices = pd.DataFrame({
+            "asset": ["TEST:A"] * 4,
+            "date_stamp": pd.date_range("2025-01-07", periods=4),
+            "price": [100.0] * 4,
+        })
+        dividends = pd.DataFrame({
+            "asset": ["TEST:A", "TEST:A"],
+            "date_stamp": pd.to_datetime(["2025-01-08", "2025-01-09"]),
+            "unadjusted_value": [2.0, 2.0],
+            "paid_out": [False, True],
+        })
+        tsp = self.make_tsp(prices, dividends)
+        tsp._apply_corporate_actions()
+        np.testing.assert_allclose(tsp._prices_df["dividend"], [0, 0, 2, 0])
+        np.testing.assert_allclose(tsp._prices_df["total_return"].iloc[1:], [1, 1.02, 1])
+
+        dividends["paid_out"] = False
+        tsp = self.make_tsp(prices, dividends)
+        tsp._apply_corporate_actions()
+        np.testing.assert_allclose(tsp._prices_df["dividend"], [0, 0, 0, 0])
+
+    def test_dividend_payout_flag_is_required_and_boolean(self):
+        prices = self.clean_test_price_df
+        dividends = self.test_dividend_df.copy()
+        with self.assertRaisesRegex(ValueError, "paid_out"):
+            TimeSeriesProcessor(self.session, prices, dividends.drop(columns="paid_out"))
+        dividends["paid_out"] = None
+        with self.assertRaisesRegex(TypeError, "paid_out"):
+            TimeSeriesProcessor(self.session, prices, dividends)
 
     def test_apply_corporate_actions_with_splits_only(self):
         """Test corporate actions with splits but no dividends."""

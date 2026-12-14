@@ -196,6 +196,7 @@ class TestManager(unittest.TestCase):
         if add_dividend:
             dividend_date = datetime.date(2024, 1, 2)
             dividend = Dividend(
+                paid_out=True,
                 base_obj=listed,
                 date_stamp=dividend_date,
                 currency='USD',

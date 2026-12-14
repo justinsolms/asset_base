@@ -5,7 +5,7 @@
 
 import datetime
 import unittest
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 import pandas as pd
 
@@ -206,6 +206,49 @@ class TestMetaData(unittest.TestCase):
 		data = self.meta.get_etfs_meta()
 		self.assertFalse(data.empty)
 		self.assertIn("isin", data.columns)
+
+	def test_dividend_policy_boundary_and_unknown(self):
+		payouts = self.meta.get_dividend_payouts([
+			("ZAE000318275", datetime.date(2025, 1, 8)),
+			("ZAE000318275", datetime.date(2025, 1, 9)),
+			("ZAE000318275", datetime.date(2025, 1, 10)),
+		])
+		self.assertEqual(payouts, [False, True, True])
+		with self.assertRaisesRegex(ValueError, "No dividend payout policy"):
+			self.meta.get_dividend_payouts([("UNKNOWN", datetime.date(2025, 1, 9))])
+		with self.assertRaisesRegex(ValueError, "Invalid dividend date"):
+			self.meta.get_dividend_payouts([("ZAE000318275", pd.NaT)])
+
+	def test_dividend_policy_multiple_changes_and_validation(self):
+		events = '''[
+			{"isin":"TEST","effective_date":"2025-02-01","paid_out":false},
+			{"isin":"TEST","effective_date":"2025-01-01","paid_out":true}
+		]'''
+		metadata = pd.DataFrame({"isin": ["TEST"], "distributions": [False]})
+		with patch("builtins.open", mock_open(read_data=events)), \
+				patch.object(self.meta, "get_etfs_meta", return_value=metadata):
+			self.assertEqual(self.meta.get_dividend_payouts([
+				("TEST", datetime.date(2024, 12, 31)),
+				("TEST", datetime.date(2025, 1, 1)),
+				("TEST", datetime.date(2025, 2, 1)),
+			]), [False, True, False])
+			with patch.object(self.meta, "get_etfs_meta", return_value=metadata.iloc[:0]):
+				self.assertEqual(
+					self.meta.get_dividend_payouts([("TEST", datetime.date(2025, 1, 1))]),
+					[True],
+				)
+				with self.assertRaisesRegex(ValueError, "No dividend payout policy"):
+					self.meta.get_dividend_payouts([("TEST", datetime.date(2024, 12, 31))])
+
+		for events in (
+			'[{"isin":"TEST","effective_date":"2025-01-01","paid_out":"true"}]',
+			'[{"isin":"TEST","effective_date":"bad","paid_out":true}]',
+			'[{"isin":"TEST","effective_date":"2025-01-01","paid_out":true},'
+			'{"isin":"TEST","effective_date":"2025-01-01","paid_out":false}]',
+		):
+			with self.subTest(events=events), patch("builtins.open", mock_open(read_data=events)):
+				with self.assertRaises(ValueError):
+					self.meta.get_dividend_events()
 
 	def test_get_indices_with_mock(self):
 		mock_df = pd.DataFrame(

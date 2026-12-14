@@ -31,8 +31,9 @@ class TimeSeriesProcessor():
         one of it's polymorphs), `date_stamp`: pd.Timestamp, `price`: numeric.
     dividends_df : pandas.DataFrame, optional
         Dividend data with column types: `asset`: asset.Asset (or one of it's
-        polymorphs), `date_stamp`: pd.Timestamp, `unadjusted_value`: numeric. If
-        provided, total returns are computed. Default is `None`.
+        polymorphs), `date_stamp`: pd.Timestamp, `unadjusted_value`: numeric,
+        `paid_out`: bool. Only cash-paid dividends contribute to returns.
+        Default is `None`.
     splits_df : pandas.DataFrame, optional
         Share split data with column types: `asset`: asset.Asset (or one of it's
         polymorphs), `date_stamp`: pd.Timestamp, `numerator`: numeric,
@@ -102,7 +103,7 @@ class TimeSeriesProcessor():
 
     ASSET_COLUMN = "asset"
     REQUIRED_PRICE_COLUMNS = {"asset", "date_stamp", "price"}
-    REQUIRED_DIVIDEND_COLUMNS = {"asset", "date_stamp", "unadjusted_value"}
+    REQUIRED_DIVIDEND_COLUMNS = {"asset", "date_stamp", "unadjusted_value", "paid_out"}
     REQUIRED_SPLIT_COLUMNS = {"asset", "date_stamp", "numerator", "denominator"}
 
     def __init__(
@@ -166,6 +167,8 @@ class TimeSeriesProcessor():
                 raise ValueError(f"dividends_df is missing required columns: {missing}")
             if dividends_df is not None and dividends_df.duplicated(subset=['asset', 'date_stamp']).any():
                 raise ValueError("dividends_df contains duplicate asset-date_stamp pairs")
+            if not all(isinstance(value, (bool, np.bool_)) for value in dividends_df["paid_out"]):
+                raise TypeError("Every value in dividends_df.paid_out must be a boolean")
         
         # Type checking splits dataframes and for duplicate asset-date_stamp pairs
         if splits_df is not None:
@@ -458,7 +461,8 @@ class TimeSeriesProcessor():
         # Build dividend series
         # -----------------------
         if self._dividends_df is not None and not self._dividends_df.empty:
-            div = self._dividends_df.copy()
+            # Consider only dividends that have been paid out
+            div = self._dividends_df.loc[self._dividends_df["paid_out"]].copy()
 
             # Ensure expected column exists (constructor enforces it)
             # Aggregate in case multiple dividends on one date (rare but possible)

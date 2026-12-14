@@ -800,6 +800,7 @@ class TestDividend(TestBase):
         self.session.commit()
 
         dividend = Dividend(
+            paid_out=True,
             base_obj=self.listed_equity,
             date_stamp=self.test_date,
             currency=self.currency_ticker,
@@ -821,6 +822,7 @@ class TestDividend(TestBase):
         self.assertEqual(dividend.unadjusted_value, self.test_dividend_unadjusted_value)
         self.assertEqual(dividend.adjusted_value, self.test_dividend_adjusted_value)
         self.assertEqual(dividend.period, self.test_dividend_period)
+        self.assertIs(dividend.paid_out, True)
 
     def test_dividend_str_repr(self):
         """Test __str__ and __repr__ methods."""
@@ -828,6 +830,7 @@ class TestDividend(TestBase):
         self.session.commit()
 
         dividend = Dividend(
+            paid_out=True,
             base_obj=self.listed_equity,
             date_stamp=self.test_date,
             currency=self.test_dividend_currency,
@@ -855,6 +858,7 @@ class TestDividend(TestBase):
         self.session.commit()
 
         dividend = Dividend(
+            paid_out=True,
             base_obj=self.listed_equity,
             date_stamp=self.test_date,
             currency=self.test_dividend_currency,
@@ -872,6 +876,7 @@ class TestDividend(TestBase):
         self.assertEqual(result_dict['currency'], self.test_dividend_currency)
         self.assertEqual(result_dict['unadjusted_value'], self.test_dividend_unadjusted_value)
         self.assertEqual(result_dict['adjusted_value'], self.test_dividend_adjusted_value)
+        self.assertIs(result_dict['paid_out'], True)
 
     def test_dividend_unique_constraint(self):
         """Test unique constraint on (asset_id, date_stamp)."""
@@ -879,6 +884,7 @@ class TestDividend(TestBase):
         self.session.commit()
 
         div1 = Dividend(
+            paid_out=True,
             base_obj=self.listed_equity,
             date_stamp=self.test_date,
             currency=self.test_dividend_currency,
@@ -894,6 +900,7 @@ class TestDividend(TestBase):
 
         # Try to create duplicate
         div2 = Dividend(
+            paid_out=True,
             base_obj=self.listed_equity,
             date_stamp=self.test_date,
             currency=self.test_dividend_currency,
@@ -915,6 +922,7 @@ class TestDividend(TestBase):
         self.session.commit()
 
         dividend = Dividend(
+            paid_out=True,
             base_obj=self.listed_equity,
             date_stamp=self.test_date,
             currency=self.test_dividend_currency,
@@ -939,6 +947,7 @@ class TestDividend(TestBase):
         self.session.commit()
 
         dividend = Dividend(
+            paid_out=True,
             base_obj=self.listed_equity,
             date_stamp=self.test_date,
             currency="USD",

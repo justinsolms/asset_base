@@ -163,6 +163,7 @@ class TestDumpReuseRoundtrip(unittest.TestCase):
 
         # Create dividend data
         div_aapl = Dividend(
+            paid_out=True,
             base_obj=apple,
             date_stamp=date(2024, 1, 3),
             currency='USD',
@@ -174,6 +175,7 @@ class TestDumpReuseRoundtrip(unittest.TestCase):
             adjusted_value=0.25
         )
         div_sap = Dividend(
+            paid_out=False,
             base_obj=sap,
             date_stamp=date(2024, 1, 4),
             currency='EUR',
@@ -264,6 +266,10 @@ class TestDumpReuseRoundtrip(unittest.TestCase):
         self.assertEqual(restored_eod_count, 10)
         self.assertEqual(restored_div_count, 2)
         self.assertEqual(restored_split_count, 1)
+        self.assertEqual(
+            {dividend._base_obj.ticker: dividend.paid_out for dividend in self.session.query(Dividend).all()},
+            {"AAPL": True, "SAP": False},
+        )
 
         # Verify specific data integrity
         apple_restored = self.session.query(ListedEquity).filter_by(ticker='AAPL').first()

@@ -21,6 +21,26 @@ $ pip install asset_base
 - In current `Asset.get_time_series_processor()` flows, this payload stores the `Asset` instance itself (not just `Asset.identity_code` string values).
 - This allows downstream workflows to access full asset attributes directly from grouped/pivoted data.
 
+### Dividend payout policy
+
+`ETFMeta.csv` contains the initial cash-distribution policy for each ETF in
+its `distributions` column. Record subsequent policy changes in
+`src/asset_base/data/static/dividend_events.json` as objects containing an
+`isin`, an ISO `effective_date`, and a boolean `paid_out`. The latest event
+on or before a dividend's `date_stamp` overrides the CSV baseline. For
+STXNAM, 2025-01-09 is the chosen policy boundary, not a verified ex-date.
+
+Every new dividend requires a known policy. Securities without an ETF
+baseline need an applicable event; missing policy is an error. `paid_out`
+identifies a cash distribution, not confirmation of payment settlement.
+Only cash distributions contribute to total returns. Dividend dataframes
+passed directly to `TimeSeriesProcessor` must include a boolean `paid_out`
+column.
+
+This schema requires a fresh database and new-format dumps. Upgrading old
+databases and dumps, and reclassifying already stored dividends after policy
+corrections, are not yet supported.
+
 ### Identity code initialization
 
 - `identity_code` is a stored database column, not a property computed on every access.

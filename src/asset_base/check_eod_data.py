@@ -7,6 +7,7 @@ import time
 import click
 import json
 import os
+import datetime
 from collections import Counter
 from asset_base.financial_data import MetaData
 from asset_base import get_tmp_path
@@ -23,11 +24,14 @@ def get_etf_tickers() -> list[str]:
     return tickers
 
 def get_distributions_dict() -> dict[str, bool]:
-    """Get a dictionary mapping JSE ETF tickers to their distributions bool value."""
-    metadata = MetaData().get_etfs_meta()
-    distributions = metadata[metadata.mic == "XJSE"][["ticker", "distributions"]]
-    distributions = {f"{row['ticker']}.JSE": row['distributions'] for _, row in distributions.iterrows()}
-    return distributions
+    """Map JSE ETF tickers to their current cash distribution policy."""
+    source = MetaData()
+    metadata = source.get_etfs_meta()
+    metadata = metadata[metadata.mic == "XJSE"]
+    payouts = source.get_dividend_payouts(
+        (isin, datetime.date.today()) for isin in metadata["isin"]
+    )
+    return {f"{ticker}.JSE": paid_out for ticker, paid_out in zip(metadata["ticker"], payouts)}
 
 def get_listed_status() -> dict[str, str]:
     """Get a dictionary mapping JSE ETF tickers to their listed status ('listed'|'delisted')."""
